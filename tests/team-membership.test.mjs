@@ -6,7 +6,7 @@ const lead = { id: 'lead' };
 const teammate = { id: 'teammate' };
 const ordinary = { id: 'ordinary' };
 
-function modernHost({ enabled = true, names = {} } = {}) {
+function host({ enabled = true, names = {} } = {}) {
   return {
     get(name) {
       if (name === 'agentTeams') return { isEnabled: root => enabled && root.id === 'lead' };
@@ -17,36 +17,34 @@ function modernHost({ enabled = true, names = {} } = {}) {
           if (agent.id === 'ordinary') return { id: 'ordinary-root' };
           return agent;
         },
-        namesOf(agent) { return { name: names[agent.id] }; },
+        namesOf(agent) { return { self: names[agent.id] ?? agent.id }; },
       };
     },
   };
 }
 
-test('rc.2 membership: Team root is lead, descendant is teammate, disabled/ordinary trees are excluded', () => {
-  const host = modernHost({ names: { teammate: 'reviewer' } });
-  assert.deepEqual(resolveTeamMembership(host, lead), { root: lead, id: 'lead', role: 'lead', name: 'lead' });
-  assert.deepEqual(resolveTeamMembership(host, teammate), { root: lead, id: 'lead', role: 'teammate', name: 'reviewer' });
-  assert.equal(resolveTeamMembership(modernHost({ enabled: false }), teammate), undefined);
-  assert.deepEqual(resolveTeamMembership(modernHost({ enabled: false }), lead),
+test('DSH 0.4 membership: Team root is lead, descendant is teammate, disabled/ordinary trees are excluded', () => {
+  const h = host({ names: { teammate: 'lead/reviewer', lead: 'lead' } });
+  assert.deepEqual(resolveTeamMembership(h, lead), { root: lead, id: 'lead', role: 'lead', name: 'lead' });
+  assert.deepEqual(resolveTeamMembership(h, teammate), { root: lead, id: 'lead', role: 'teammate', name: 'lead/reviewer' });
+  assert.equal(resolveTeamMembership(host({ enabled: false }), teammate), undefined);
+  assert.deepEqual(resolveTeamMembership(host({ enabled: false }), lead),
     { root: lead, id: 'lead', role: 'lead', name: 'lead', teamEnabled: false });
-  assert.equal(resolveTeamMembership(modernHost(), ordinary), undefined);
+  assert.equal(resolveTeamMembership(host(), ordinary), undefined);
   // Remote RPC callers pass only a durable { id }; resolve it before touching
   // subagents.rootOf(), which requires the live Agent object.
-  assert.deepEqual(resolveTeamMembership(host, { id: 'lead' }), { root: lead, id: 'lead', role: 'lead', name: 'lead' });
-  assert.deepEqual(resolveTeamMembership(host, { id: 'teammate' }), { root: lead, id: 'lead', role: 'teammate', name: 'reviewer' });
+  assert.deepEqual(resolveTeamMembership(h, { id: 'lead' }), { root: lead, id: 'lead', role: 'lead', name: 'lead' });
+  assert.deepEqual(resolveTeamMembership(h, { id: 'teammate' }), { root: lead, id: 'lead', role: 'teammate', name: 'lead/reviewer' });
 });
 
-test('legacy membership wins for rc.1 hosts and preserves roster failures', () => {
-  const membership = { root: lead, id: 'lead', role: 'lead', name: 'lead' };
-  const host = {
+test('DSH 0.4 membership: missing services or root lookup failures are treated as non-members', () => {
+  assert.equal(resolveTeamMembership({ get() { return undefined; } }, lead), undefined);
+  const broken = {
     get(name) {
-      if (name === 'agentTeams') return { tryMembership: agent => agent.id === 'lead' ? membership : undefined };
+      if (name === 'agentTeams') return { isEnabled() { return true; } };
+      if (name === 'subagents') return { rootOf() { throw new Error('tree unavailable'); }, namesOf() { return undefined; } };
+      return undefined;
     },
   };
-  assert.deepEqual(resolveTeamMembership(host, lead), membership);
-  assert.equal(resolveTeamMembership(host, teammate), undefined);
-
-  const broken = { get(name) { return name === 'agentTeams' ? { tryMembership() { throw new Error('roster down'); } } : undefined; } };
-  assert.throws(() => resolveTeamMembership(broken, lead), /roster down/);
+  assert.equal(resolveTeamMembership(broken, lead), undefined);
 });

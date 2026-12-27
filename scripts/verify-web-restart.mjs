@@ -37,8 +37,7 @@ try {
     name: 'model-pin-debug-profile', private: true,
     dependencies: { [manifest.name]: 'file:./candidate' },
     dsh: { profile: { bundles: [
-      '@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app',
-      '@deepseek-ai/dsh-experimental-agent-team-profile', manifest.name,
+      '@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', manifest.name,
     ] } },
   }, null, 2));
   await writeFile(join(profile, 'pnpm-workspace.yaml'), 'packages:\n  - .\nnodeLinker: hoisted\nautoInstallPeers: false\n');

@@ -1,12 +1,11 @@
-/** React rows in DSH's model/reasoning menu plus native popupSelect launchers. */
-import { useEffect, useState } from 'react';
-import type { CSSProperties } from 'react';
-import type { PopupSpec } from '@deepseek-ai/dsh-client-ui-commands/client';
+/** React rows and detail panes in DSH's model/reasoning menu. */
+import { Fragment, useEffect, useMemo, useState } from 'react';
+import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent } from 'react';
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
 import type {} from '@deepseek-ai/dsh-client-ui-model-selection/client';
 import type {} from '@deepseek-ai/dsh-client-ui-session/client';
 import type { PresetRow } from './preset-policy.ts';
-import type { PresetDisplayText } from './team-menu-data.ts';
+import type { PresetDisplayText, TeamMenuOption, TeamMenuRowState } from './team-menu-data.ts';
 import { loadTeamMenuData, saveTeamMenuChoice } from './team-menu-data.ts';
 import type {
   TeamMenuChoice,
@@ -20,6 +19,7 @@ const zh = {
   rowModel: 'Team 模型',
   rowEffort: 'Team 推理等级',
   loading: '加载中…',
+  retry: '重试',
   unavailable: '不可用',
   follow: '跟随主 Agent',
   modelDefault: '模型默认',
@@ -47,6 +47,7 @@ const en: Record<keyof typeof zh, string> = {
   rowModel: 'Team model',
   rowEffort: 'Team reasoning effort',
   loading: 'Loading…',
+  retry: 'Retry',
   unavailable: 'Unavailable',
   follow: 'Follow main Agent',
   modelDefault: 'Model default',
@@ -71,6 +72,7 @@ const en: Record<keyof typeof zh, string> = {
 };
 
 export type TeamMenuKey = keyof typeof zh;
+export const teamPaneKey = (kind: TeamMenuKind): string => `team-${kind}`;
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap {
@@ -80,16 +82,8 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 
 export const teamMenuLocale = { zh, en };
 
-interface TeamPopupContext { sessionId: string }
-interface PopupControllerLike {
-  open(command: string, spec: PopupSpec<TeamPopupContext>, context: TeamPopupContext, segment: { via: 'enter'; token: string }): void;
-}
-
 /** Session-independent controller shared by the model-menu rows. */
 export class TeamMenuController {
-  private readonly choices = new Map<string, TeamMenuChoice>();
-  private readonly revisions = new Map<string, number>();
-
   constructor(
     private readonly ctx: Parameters<typeof loadTeamMenuData>[0],
     private readonly labels: TeamMenuLabels,
@@ -100,48 +94,9 @@ export class TeamMenuController {
     return loadTeamMenuData(this.ctx, sessionId, this.labels, this.displayPreset);
   }
 
-  /** Open the same native popupSelect shell used by slash commands. */
-  open(sessionId: string, kind: TeamMenuKind): void {
-    const binding = this.ctx.sessions.binding(sessionId);
-    const commandUi = this.ctx.commandUi;
-    const popup = commandUi?.popupFor?.(binding?.ctx) as PopupControllerLike | undefined;
-    if (binding?.ctx === undefined || popup === undefined) return;
-    popup.open(`team-${kind}`, this.spec(kind), { sessionId }, { via: 'enter', token: `/team-${kind}` });
-  }
-
-  private spec(kind: TeamMenuKind): PopupSpec<TeamPopupContext> {
-    const searchLabel = kind === 'preset'
-      ? this.labels.searchPreset
-      : kind === 'model' ? this.labels.searchModel : this.labels.searchEffort;
-    return {
-      searchMode: 'fuzzy-label',
-      searchLabels: () => ({ placeholder: searchLabel, empty: this.labels.empty, noResults: this.labels.noResults }),
-      options: async (context, signal) => {
-        signal.throwIfAborted();
-        const data = await this.load(context.sessionId);
-        signal.throwIfAborted();
-        const row = data[kind];
-        if (row.error !== undefined && row.options.length === 0) throw new Error(row.error);
-        for (const option of row.options) {
-          const id = `${context.sessionId}:${kind}:${option.id}`;
-          this.choices.set(id, option.choice);
-          this.revisions.set(id, row.revision);
-        }
-        return row.options.map(option => ({
-          id: `${context.sessionId}:${kind}:${option.id}`,
-          label: option.label,
-          ...(option.detail === undefined ? {} : { detail: option.detail }),
-          ...(option.group === undefined ? {} : { group: option.group }),
-          ...(option.active === true ? { active: true } : {}),
-        }));
-      },
-      onSelect: async (option, context) => {
-        const choice = this.choices.get(option.id);
-        const revision = this.revisions.get(option.id);
-        if (choice === undefined || revision === undefined) throw new Error(this.labels.unavailable);
-        await saveTeamMenuChoice(this.ctx, context.sessionId, choice, revision, this.labels);
-      },
-    };
+  /** Persist one choice from a model-menu detail pane. */
+  save(sessionId: string, choice: TeamMenuChoice, revision: number): Promise<void> {
+    return saveTeamMenuChoice(this.ctx, sessionId, choice, revision, this.labels);
   }
 }
 
@@ -177,7 +132,7 @@ const valueStyle: CSSProperties = {
 
 /** Render the three Team settings rows only in a root conversation. */
 export function TeamSettingsRows(props: MenuRowsProps) {
-  const { controller, sessionId, locked, dismiss, t } = props;
+  const { controller, sessionId, locked, openPane, t } = props;
   const addressedChild = props.useSession(snapshot => snapshot.subagent !== null);
   const listedChild = props.useSessions(state => state.byId[sessionId]?.origin === 'subagent');
   const [data, setData] = useState<TeamMenuData | null>(null);
@@ -219,6 +174,7 @@ export function TeamSettingsRows(props: MenuRowsProps) {
             role="menuitem"
             disabled={locked}
             aria-haspopup="dialog"
+            data-model-menu-pane={teamPaneKey(row.kind)}
             title={row.rowError ?? error ?? undefined}
             style={{
               ...rowStyle,
@@ -227,13 +183,223 @@ export function TeamSettingsRows(props: MenuRowsProps) {
             }}
             onClick={() => {
               if (locked) return;
-              dismiss();
-              controller.open(sessionId, row.kind);
+              openPane({ key: teamPaneKey(row.kind), title: row.label });
             }}
           >
             <span>{row.label}</span>
             <span style={valueStyle}>{unavailable ? t('unavailable') : row.value}</span>
           </button>
+        );
+      })}
+    </div>
+  );
+}
+
+type TeamPaneProps = PropsRuntime<'conversation.input.model.pane'>
+  & PropsLocale<'agentTeamMenu'>
+  & { controller: TeamMenuController; kind: TeamMenuKind };
+
+const paneStyle: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  gap: 2,
+  minWidth: 0,
+};
+const paneSearchStyle: CSSProperties = {
+  boxSizing: 'border-box',
+  width: '100%',
+  margin: '2px 0 3px',
+  border: 0,
+  outline: 'none',
+  background: 'transparent',
+  color: 'var(--dsw-alias-label-primary)',
+  font: 'inherit',
+  fontSize: 12,
+  lineHeight: '18px',
+  padding: '5px 7px',
+};
+const paneOptionStyle: CSSProperties = {
+  display: 'flex',
+  alignItems: 'center',
+  gap: 6,
+  width: '100%',
+  minHeight: 32,
+  border: 0,
+  borderRadius: 'var(--dsw-radius-md)',
+  background: 'transparent',
+  color: 'inherit',
+  cursor: 'pointer',
+  font: 'inherit',
+  fontSize: 13,
+  lineHeight: '18px',
+  padding: '5px 7px',
+  textAlign: 'left',
+};
+const paneDetailStyle: CSSProperties = {
+  display: 'block',
+  overflow: 'hidden',
+  color: 'var(--dsw-alias-label-tertiary)',
+  fontSize: 11,
+  lineHeight: '15px',
+  textOverflow: 'ellipsis',
+  whiteSpace: 'nowrap',
+};
+const paneAlertStyle: CSSProperties = {
+  color: 'var(--dsw-alias-state-error-primary)',
+  fontSize: 11,
+  lineHeight: '16px',
+  padding: '5px 7px',
+};
+const paneRetryStyle: CSSProperties = {
+  marginLeft: 'auto',
+  border: '0.5px solid var(--dsw-alias-border-inverted)',
+  borderRadius: 'var(--dsw-radius-sm)',
+  background: 'transparent',
+  color: 'var(--dsw-alias-label-primary)',
+  cursor: 'pointer',
+  font: 'inherit',
+  fontSize: 11,
+  padding: '2px 7px',
+};
+
+/** Render one Team choice list inside the composer model-menu detail pane. */
+export function TeamSettingsPane(props: TeamPaneProps) {
+  const { controller, kind, sessionId, locked, dismiss, reportFailure, t } = props;
+  const [data, setData] = useState<TeamMenuRowState | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [query, setQuery] = useState('');
+  const [highlightedId, setHighlightedId] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [reload, setReload] = useState(0);
+  const searchPlaceholder = kind === 'preset'
+    ? t('searchPreset')
+    : kind === 'model' ? t('searchModel') : t('searchEffort');
+  const disabled = locked || busy;
+
+  useEffect(() => {
+    let live = true;
+    setData(null);
+    setError(null);
+    setQuery('');
+    setHighlightedId(null);
+    void controller.load(sessionId).then(value => {
+      if (!live) return;
+      const row = value[kind];
+      setData(row);
+      setHighlightedId((row.options.find(option => option.active === true) ?? row.options[0])?.id ?? null);
+    }, (reason: unknown) => {
+      if (live) setError(reason instanceof Error ? reason.message : String(reason));
+    });
+    return () => { live = false; };
+  }, [controller, kind, sessionId, reload]);
+
+  const options = data?.options ?? [];
+  const visible = useMemo(() => {
+    const needle = query.trim().toLocaleLowerCase();
+    if (needle.length === 0) return options;
+    return options.filter(option => [option.label, option.detail, option.group?.name, option.group?.label]
+      .some(value => value !== undefined && value.toLocaleLowerCase().includes(needle)));
+  }, [options, query]);
+  const highlightedIndex = Math.max(0, visible.findIndex(option => option.id === highlightedId));
+  const rowError = error ?? data?.error;
+
+  const choose = async (option: TeamMenuOption): Promise<void> => {
+    if (disabled || data === null) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await controller.save(sessionId, option.choice, data.revision);
+      dismiss();
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : String(reason);
+      setError(message);
+      reportFailure(message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const onSearchKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>): void => {
+    if (event.nativeEvent.isComposing) return;
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      if (visible.length === 0) return;
+      const direction = event.key === 'ArrowDown' ? 1 : -1;
+      const next = (highlightedIndex + direction + visible.length) % visible.length;
+      setHighlightedId(visible[next].id);
+      return;
+    }
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      const option = visible[highlightedIndex];
+      if (option !== undefined) void choose(option);
+    }
+  };
+
+  let lastGroup: string | undefined;
+  return (
+    <div data-dsh-team-settings-pane={kind} style={paneStyle}>
+      <input
+        autoFocus
+        type="text"
+        role="searchbox"
+        aria-label={searchPlaceholder}
+        placeholder={searchPlaceholder}
+        value={query}
+        readOnly={busy}
+        onChange={(event) => {
+          setQuery(event.currentTarget.value);
+          setHighlightedId(null);
+        }}
+        onKeyDown={onSearchKeyDown}
+        style={paneSearchStyle}
+      />
+      {rowError !== undefined && (
+        <div role="alert" style={paneAlertStyle}>
+          {rowError}
+          <button type="button" style={paneRetryStyle} onClick={() => setReload(value => value + 1)}>
+            {t('retry')}
+          </button>
+        </div>
+      )}
+      {data === null && rowError === undefined && (
+        <div role="status" style={paneAlertStyle}>{t('loading')}</div>
+      )}
+      {data !== null && visible.length === 0 && (
+        <div role="status" style={paneAlertStyle}>{query.trim() === '' ? t('empty') : t('noResults')}</div>
+      )}
+      {visible.map((option, index) => {
+        const group = option.group?.label;
+        const showGroup = group !== undefined && group !== lastGroup;
+        lastGroup = group;
+        const highlighted = index === highlightedIndex;
+        return (
+          <Fragment key={option.id}>
+            {showGroup && (
+              <div role="presentation" style={{ ...paneAlertStyle, paddingBottom: 2, paddingTop: 5 }}>
+                {group}
+              </div>
+            )}
+            <button
+              type="button"
+              role="menuitemradio"
+              aria-checked={option.active === true}
+              disabled={disabled}
+              tabIndex={-1}
+              title={option.detail}
+              style={{ ...paneOptionStyle, ...(highlighted ? { background: 'var(--dsw-alias-interactive-bg-hover)' } : {}),
+                ...(disabled ? { cursor: 'not-allowed', opacity: 0.55 } : {}) }}
+              onMouseMove={() => { if (!disabled) setHighlightedId(option.id); }}
+              onFocus={() => { if (!disabled) setHighlightedId(option.id); }}
+              onClick={() => { void choose(option); }}
+            >
+              <span style={{ display: 'flex', flex: 1, flexDirection: 'column', minWidth: 0 }}>
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{option.label}</span>
+                {option.detail !== undefined && <span style={paneDetailStyle}>{option.detail}</span>}
+              </span>
+              {option.active === true && <span aria-hidden="true">✓</span>}
+            </button>
+          </Fragment>
         );
       })}
     </div>

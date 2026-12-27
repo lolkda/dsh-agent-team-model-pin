@@ -110,7 +110,6 @@ test('preset popup is one localized client contribution for both root and child 
   assert.equal(child.available(session('absent')), false);
   assert.equal(root.ui, child.ui);
   assert.equal(root.ui.kind, 'popupSelect');
-  assert.equal(root.ui.searchMode, 'fuzzy-label');
   assert.match(root.description(), /future teammates/);
   assert.match(root.ui.searchLabels().placeholder, /presets/);
 });
@@ -186,38 +185,38 @@ test('optional Cordis namespace is resolved through the injected child, not unde
   const root = new Context();
   class RemoteFacade extends Service {
     constructor(ctx) { super(ctx, 'remote'); }
-    get settings() { return this.ctx['remote.settings']; }
-    get agentPresets() { return this.ctx['remote.agentPresets']; }
-    get teamSettings() { return this.ctx['remote.teamSettings']; }
+    get settings() { return this.ctx['remote:settings']; }
+    get agentPresets() { return this.ctx['remote:agentPresets']; }
+    get teamSettings() { return this.ctx['remote:teamSettings']; }
   }
   // Real DSH Remote namespaces are Cordis Services, not plain objects. Every
   // context read creates a fresh caller-traced Proxy around the same service.
   class CommandsNamespace extends Service {
-    constructor(ctx) { super(ctx, 'remote.teamSettings'); }
+    constructor(ctx) { super(ctx, 'remote:teamSettings'); }
     preset(...args) { return h.ctx.remote.teamSettings.preset(...args); }
   }
   class CatalogNamespace extends Service {
-    constructor(ctx) { super(ctx, 'remote.agentPresets'); }
+    constructor(ctx) { super(ctx, 'remote:agentPresets'); }
     list() { return h.ctx.remote.agentPresets.list(); }
   }
   const services = await root.plugin({ name: 'preset-test-services', apply(ctx) {
     ctx.provide('commandUi', h.ctx.commandUi);
     ctx.provide('sessions', h.ctx.sessions);
     ctx.provide('locale', h.ctx.locale);
-    ctx.provide('remote.settings', h.ctx.remote.settings);
+    ctx.provide('remote:settings', h.ctx.remote.settings);
     new CommandsNamespace(ctx);
     new RemoteFacade(ctx);
   } });
   const mounted = await root.plugin({ name: 'preset-test-client',
-    inject: ['commandUi', 'sessions', 'locale', 'remote', 'remote.settings'], apply: installPresetCommand });
+    inject: ['commandUi', 'sessions', 'locale', 'remote', 'remote:settings'], apply: installPresetCommand });
   t.after(async () => { await mounted.dispose(); await services.dispose(); });
   await assert.rejects(h.open(), /catalog is unavailable/);
   const catalog = await root.plugin({ name: 'preset-test-catalog', apply(ctx) { new CatalogNamespace(ctx); } });
   // Cordis settles dynamic child activation after its required service appears.
   await catalog.await();
   await new Promise(resolve => setImmediate(resolve));
-  assert.notEqual(root.get('remote.agentPresets'), root.get('remote.agentPresets'), 'the SDK retraces each read');
-  assert.notEqual(root.get('remote.teamSettings'), root.get('remote.teamSettings'), 'commands use the same tracing protocol');
+  assert.notEqual(root.get('remote:agentPresets'), root.get('remote:agentPresets'), 'the SDK retraces each read');
+  assert.notEqual(root.get('remote:teamSettings'), root.get('remote:teamSettings'), 'commands use the same tracing protocol');
   const popup = await h.open();
   assert.equal(popup.rows.length, 3);
   await popup.choose('reviewer');

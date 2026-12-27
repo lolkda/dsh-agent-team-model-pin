@@ -95,6 +95,16 @@ test('release: the README gate installs the DSH runtime package.json pins, not a
   assert.ok(deriveFromManifest.test(readme), 'README.md must show the deriving command');
 });
 
+test('release: both workflows apply the dsh-dev-image child-setup host patch before testing', () => {
+  for (const [name, workflow] of [['ci', ci], ['release', release]]) {
+    const install = workflow.indexOf('Install the DSH runtime the integration suites need');
+    const patch = workflow.indexOf('node scripts/apply-dsh-host-patch.mjs');
+    const typecheck = workflow.indexOf('name: Typecheck');
+    assert.ok(install !== -1 && patch > install && typecheck > patch,
+      `${name}.yml must apply the host patch after installing DSH and before typecheck/tests`);
+  }
+});
+
 test('release: the publish job publishes the tarball the verify job built', () => {
   const publishJob = release.slice(release.indexOf('\n  publish:'));
   assert.ok(/actions\/upload-artifact@/.test(release),

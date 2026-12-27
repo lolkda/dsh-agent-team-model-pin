@@ -30,8 +30,13 @@ function harness(options = {}) {
   };
   const host = {
     get(name) { return ({ settings: options.noSettings ? undefined : service, agentPresets: options.noPresets ? undefined : catalog,
-      subagents: options.unsupported ? {} : { childSetupVersion: 1, registerChildSetup() {} } })[name]; },
-    agentTeams: { tryMembership(agent) { return agent.id === 'stranger' ? undefined : { root: { id: agent.id === 'mate' ? 'lead' : agent.id }, role: agent.id === 'mate' ? 'teammate' : 'lead' }; } },
+      agents: { get(id) { return { id }; } },
+      agentTeams: { isEnabled(root) { return root.id === 'lead'; } },
+      subagents: {
+        ...(options.unsupported ? {} : { childSetupVersion: 1, registerChildSetup() {} }),
+        rootOf(agent) { return agent.id === 'mate' ? { id: 'lead' } : agent.id === 'stranger' ? { id: 'other-root' } : agent; },
+        namesOf(agent) { return { self: agent.id === 'mate' ? 'lead/mate' : agent.id }; },
+      } })[name]; },
     commands: { register(value) { definition = value; return () => { definition = undefined; }; } },
     effect(callback) { return callback(); },
   };
@@ -81,7 +86,7 @@ test('popup follow selection writes explicit null without clearing unrelated set
   assert.deepEqual(h.settings.sessions, beforeModel);
 });
 
-test('popup follow selection is safe to persist even when the native child-setup patch is absent', async () => {
+test('popup follow selection is safe to persist even when the host child-setup patch is absent', async () => {
   const h = harness({ unsupported: true });
   const result = await h.invoke('apply 7 null');
   assert.equal(result.kind, 'success');
@@ -102,6 +107,16 @@ for (const [label, options, input, pattern] of [
   const result = await h.invoke(input);
   assert.equal(result.kind, 'error');
   assert.match(result.text, pattern);
+  assert.equal(h.writes.length, 0);
+});
+
+test('unsupported host reports the missing childSetupVersion host patch, not an incomplete DSH release', async () => {
+  const h = harness({ unsupported: true });
+  const result = await h.invoke('apply 7 "coder"');
+  assert.equal(result.kind, 'error');
+  assert.match(result.text, /childSetupVersion=1/);
+  assert.match(result.text, /宿主补丁|dsh-dev-image/);
+  assert.doesNotMatch(result.text, /完整的 DSH 0\.4 发行版/);
   assert.equal(h.writes.length, 0);
 });
 
@@ -137,7 +152,7 @@ test('popup save rejects nonmembers and accepts preset IDs matching former CLI k
   assert.equal(h.settings.presetSessions.lead, 'show');
 });
 
-test('rc.2 RPC id reference resolves the live Agent before subagent membership', async () => {
+test('RPC id reference resolves the live Agent before subagent membership', async () => {
   const liveLead = { id: 'lead' };
   const settings = { describe: () => [{ ns: NS, revision: 1 }], async mutate() {} };
   const presets = { resolve: async id => ({ id }) };
@@ -151,7 +166,7 @@ test('rc.2 RPC id reference resolves the live Agent before subagent membership',
         subagents: {
           childSetupVersion: 1, registerChildSetup() {},
           rootOf(agent) { assert.equal(agent, liveLead); return liveLead; },
-          namesOf(agent) { assert.equal(agent, liveLead); return { name: 'lead' }; },
+          namesOf(agent) { assert.equal(agent, liveLead); return { self: 'lead' }; },
         },
       })[name];
     },

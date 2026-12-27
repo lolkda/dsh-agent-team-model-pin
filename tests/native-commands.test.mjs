@@ -256,7 +256,7 @@ test('native commands: native single-flight blocks duplicate writes and permits 
   assert.equal(state(ui).open, false);
 });
 
-for (const namespace of ['remote.settings']) {
+for (const namespace of ['remote:settings']) {
   test(`native commands: missing ${namespace} is visible without replacing the native model control`, integration, async (t) => {
     const ui = await mount(t, { omitNamespace: namespace });
     // The visible native picker already warmed A's directory. Open B's command
@@ -427,6 +427,42 @@ test('native preset command: model menu writes and native main picker preserve t
   assert.equal(ui.calls.presetCalls.length, 1, 'only the preset picker invokes the preset RPC');
   assert.equal(ui.calls.settings.length, 1, 'the Team model picker retains its independent model mutation');
   assert.deepEqual(ui.occupants(), ui.before);
+});
+
+test('native model menu: Team preset row opens the official pane and saves through the guarded RPC', integration, async (t) => {
+  const ui = await mount(t, { teamPreset: true });
+  const pane = await ui.openTeamPane('preset');
+  assert.equal(pane.getAttribute('data-dsh-team-settings-pane'), 'preset');
+  assert.ok(pane.querySelector('input[role="searchbox"]'), 'the pane provides its own search focus');
+  const options = [...pane.querySelectorAll('button[role="menuitemradio"]')];
+  const follow = options.find(button => button.textContent.includes('跟随主 Agent'));
+  assert.match(follow.textContent, /✓/, 'the active Team preset is marked');
+  const reviewer = options.find(button => button.textContent.includes('Reviewer'));
+  assert.ok(reviewer);
+  await ui.click(reviewer);
+  for (let attempt = 0; attempt < 20 && ui.calls.presetCalls.length === 0; attempt++) await ui.settle();
+  assert.equal(ui.calls.presetCalls.length, 1, 'the pane saves through the plugin RPC, not a direct settings write');
+  assert.deepEqual(ui.calls.presetCalls[0].slice(0, 3), ['lead-A', 1, 'reviewer']);
+  assert.equal(ui.view.value.presetSessions['lead-A'], 'reviewer');
+  assert.equal(ui.modelMenu(), null, 'a successful pane choice dismisses the model menu');
+  assert.deepEqual(ui.calls.settings, []);
+  assert.deepEqual(ui.errors, []);
+});
+
+test('native model menu: Team model pane saves the selected route as the opening Lead pin', integration, async (t) => {
+  const ui = await mount(t, { teamPreset: true });
+  const pane = await ui.openTeamPane('model');
+  const option = [...pane.querySelectorAll('button[role="menuitemradio"]')]
+    .find(button => button.textContent.includes('team'));
+  assert.ok(option, 'the pane lists the native model catalog');
+  await ui.click(option);
+  for (let attempt = 0; attempt < 20 && ui.calls.settings.length === 0; attempt++) await ui.settle();
+  assert.equal(ui.calls.settings.length, 1);
+  assert.deepEqual(ui.calls.settings[0][1], [
+    { op: 'set', path: ['sessions', 'lead-A'], value: { provider: 'p', model: 'team', modelDefault: true } },
+  ]);
+  assert.equal(ui.view.value.presetSessions?.['lead-A'], undefined, 'the model pane leaves preset policy untouched');
+  assert.deepEqual(ui.errors, []);
 });
 
 

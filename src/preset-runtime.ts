@@ -3,8 +3,10 @@
  * request pipeline or agent/created. Cordis snapshots scoped creation listeners
  * before dispatch; rebinding there would run the old preset's initializers.
  *
- * Requires the explicitly advertised native child-setup extension. Stock rc.2
- * lacks that pre-publication seam; the image applies the maintained host patch.
+ * Requires the host `childSetupVersion = 1` seam. Stock DSH 0.4.0-rc.1 does
+ * not ship it; dsh-dev-image applies
+ * `patches/dsh-subagent-child-setup-v1.patch` to @deepseek-ai/dsh-subagent.
+ * The plugin only detects the capability and fails closed without it.
  */
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
@@ -28,10 +30,6 @@ interface ChildSetupRuntime {
   readonly childSetupVersion: 1;
   registerChildSetup(callback: (input: TeamPresetChildSetup) => Promise<TeamPresetSetupCommit | void>): () => void;
 }
-interface LegacyTeams {
-  tryMembership(agent: Agent): { role: 'lead' | 'teammate'; root: Agent } | undefined;
-  listMembers(parent: Agent): readonly { id: string; role: 'lead' | 'teammate'; status?: string }[];
-}
 type Presets = Pick<AgentPresetRegistry, 'mount' | 'composedPreset'>;
 interface ServiceAccess { get(name: string): unknown }
 
@@ -46,9 +44,9 @@ function presetId(value: unknown, origin: string): string {
 }
 
 /** Only the child's own suffix can override its creation header, never fork history. */
-function ownSelection(agent: Agent): string | undefined {
+async function ownSelection(agent: Agent): Promise<string | undefined> {
   let selected: string | undefined;
-  for (const event of agent.session.snapshotEvents(agent.session.inheritedEventCount)) {
+  for (const event of await agent.session.readEvents(agent.session.inheritedEventCount)) {
     if (event.type === 'agent-preset/selected') selected = presetId(event.data.agentPreset, 'persisted');
   }
   return selected;
@@ -67,20 +65,18 @@ function requirePresets(host: ServiceAccess): Presets {
  * The native activation still owns policies, persona/tool restrictions, registry
  * publication and failure cleanup. Ordinary subagents and Leads are untouched.
  */
-export function installTeamPresetRuntime(host: Context, capture: TeamPresetCapture, membershipAccess: ServiceAccess = host as unknown as ServiceAccess): void {
+export function installTeamPresetRuntime(host: Context, capture: TeamPresetCapture): void {
   const access = host as unknown as ServiceAccess;
   let attached: object | undefined;
   {
     // Compatibility guard only: NEVER mount from this late event. A manually
     // edited explicit setting must not silently run a child with the Lead preset.
-    const offGuard = host.on('agent/created', ({ agent, source }) => {
+    const offGuard = host.on('agent/created', async ({ agent, source }) => {
       if (attached !== undefined) return;
-      const membership = resolveTeamMembership(membershipAccess, agent);
+      const membership = resolveTeamMembership(access, agent);
       if (membership?.role !== 'teammate') return;
       if (source === 'resume') {
-        // Old/custom model-only drivers may not expose the native Session log.
-        if (!agent.session?.header || typeof agent.session.snapshotEvents !== 'function') return;
-        const expected = ownSelection(agent) ?? agent.session.header.agentPreset;
+        const expected = (await ownSelection(agent)) ?? agent.session.header.agentPreset;
         if (expected === undefined) return;
         const current = service<Partial<Presets>>(access, 'agentPresets')?.composedPreset?.(agent.ctx);
         if (current !== expected) {
@@ -92,7 +88,7 @@ export function installTeamPresetRuntime(host: Context, capture: TeamPresetCaptu
       const requested = capture(membership.root.id);
       if (requested === null || requested === undefined) return;
       presetId(requested, 'configured');
-      throw new Error('agent-team-model-pin: 当前 DSH 缺少安全的队友创建前预设接口（childSetupVersion=1）；本次队友创建已拒绝，未以其他预设继续运行。');
+      throw new Error('agent-team-model-pin: 当前 DSH 宿主缺少安全的队友创建前预设接口（childSetupVersion=1）；需要带 dsh-dev-image 宿主补丁的 DSH 0.4。本次队友创建已拒绝，未以其他预设继续运行。');
     });
     host.effect(() => () => offGuard());
   }
@@ -112,23 +108,14 @@ function installNativePresetRuntime(host: Context, capture: TeamPresetCapture): 
   let active = true;
   const runtime = service<ChildSetupRuntime>(access, 'subagents')!;
   const stop = runtime.registerChildSetup(async ({ childCtx, child, parent, source, signal }) => {
-    const legacyTeams = service<LegacyTeams>(access, 'agentTeams');
     const membership = resolveTeamMembership(access, parent);
     if (membership === undefined) return;
     // A root Lead is a valid /team-preset target even before Team mode is
     // enabled, but ordinary subagents must never receive Team preset policy.
     if (membership.teamEnabled === false) return;
-    if (typeof legacyTeams?.tryMembership === 'function') {
-      // The 0.2.1 roster only has direct Lead children; preserve that boundary.
-      if (membership.role !== 'lead' || membership.root !== parent) return;
-      // tryMembership(child) is deliberately NOT used: this child is unpublished.
-      if (child.session.header.parentSession !== parent.id
-        || !legacyTeams.listMembers(parent).some(row => row.id === child.id && row.role === 'teammate' && row.status !== 'failed')) return;
-    } else if (child.session.header.parentSession !== parent.id) {
-      // DSH 0.2.2 has one tree identity: every descendant of an enabled root
-      // is a Team member, and this exact parent is the one being composed.
-      return;
-    }
+    // DSH 0.4 has one tree identity: every descendant of an enabled root is
+    // a Team member, and this exact parent is the one being composed.
+    if (child.session.header.parentSession !== parent.id) return;
     const leadId = membership.root.id;
 
     const assertInitializing = (): void => {
@@ -139,7 +126,10 @@ function installNativePresetRuntime(host: Context, capture: TeamPresetCapture): 
       }
     };
     assertInitializing();
-    const recorded = ownSelection(child);
+    // Capture synchronously before the first await: concurrent menu changes
+    // affect future creations, not this one in-flight child.
+    const requested = source === 'startup' ? capture(leadId) : undefined;
+    const recorded = await ownSelection(child);
     let selected: string | undefined;
     let presets: Presets | undefined;
 
@@ -151,9 +141,6 @@ function installNativePresetRuntime(host: Context, capture: TeamPresetCapture): 
       presets = requirePresets(access);
       if (presets.composedPreset(childCtx) !== selected) await presets.mount(childCtx, selected);
     } else if (source === 'startup') {
-      // Capture synchronously before the first await: concurrent menu changes
-      // affect future creations, not this one in-flight child.
-      const requested = capture(leadId);
       if (requested === null || requested === undefined) {
         const available = service<Partial<Presets>>(access, 'agentPresets');
         if (typeof available?.composedPreset !== 'function') return;

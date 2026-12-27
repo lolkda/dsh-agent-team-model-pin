@@ -1,4 +1,4 @@
-// Host half in the DSH 0.2.2 model-selection contract:
+// Host half in the DSH 0.4 model-selection contract:
 //   * the runtime pin remains the plugin entry config's volatile `sessions` field;
 //   * the effective route is written through the Agent-owned `agent.model.select()`;
 //   * the standard Loop captures that selection at the next step boundary.
@@ -69,12 +69,18 @@ async function harness(t, config = {}) {
     logger: { warn() {} },
     provide(name, value) { services.set(name, value); },
     agents: { list: () => agents },
-    agentTeams: { tryMembership: (value) => value.id === rootAgent.id
-      ? { root: rootAgent, id: 'team', name: 'lead', role: 'lead' }
-      : { root: rootAgent, id: 'team', name: value.id, role: 'teammate' } },
     commands: { register(value) { services.set(`command:${value.name}`, value); return () => services.delete(`command:${value.name}`); } },
     inject(_deps, cb) { cb({ get: name => services.get(name) }); },
-    get(name) { return services.get(name) ?? (name === 'settings' ? settings : name === 'agents' ? { list: () => agents } : undefined); },
+    get(name) {
+      if (name === 'settings') return settings;
+      if (name === 'agents') return { list: () => agents, get: id => agents.find(agent => agent.id === id) };
+      if (name === 'agentTeams') return { isEnabled: root => root.id === rootAgent.id };
+      if (name === 'subagents') return {
+        rootOf: value => value.id === rootAgent.id || value.id === childAgent.id ? rootAgent : value,
+        namesOf: value => ({ self: value.id === rootAgent.id ? 'lead' : `lead/${value.id}` }),
+      };
+      return services.get(name);
+    },
     on(event, cb) { services.set(`event:${event}`, cb); return () => services.delete(`event:${event}`); },
     effect(callback) { callback(); return () => {}; },
     fiber: { entry: { options: { id: 'agent-team-model-pin' } } },

@@ -13,7 +13,6 @@ interface SelectOption {
 }
 interface PopupSpec {
   kind: 'popupSelect';
-  searchMode: 'fuzzy-label';
   searchLabels(): { placeholder: string; empty: string; noResults: string };
   options(session: SessionContext, signal: AbortSignal): Promise<readonly SelectOption[]>;
   onSelect(option: SelectOption, session: SessionContext): Promise<void>;
@@ -167,7 +166,7 @@ export function installPresetCommand(ctx: PresetClientContext): void {
   let saveSource: (() => PresetSaveRemote | undefined) | undefined;
 
   if (ctx.inject) {
-    ctx.inject(['remote.agentPresets'], child => {
+    ctx.inject(['remote:agentPresets'], child => {
       // Cordis creates a new traced Proxy on every Context service read.
       // Retain one caller-bound handle for this injection lifetime; comparing
       // fresh reads would falsely invalidate every opened menu.
@@ -176,7 +175,7 @@ export function installPresetCommand(ctx: PresetClientContext): void {
       catalogSource = source;
       child.effect(() => () => { if (catalogSource === source) catalogSource = undefined; });
     });
-    ctx.inject(['remote.teamSettings'], child => {
+    ctx.inject(['remote:teamSettings'], child => {
       const remote = child.remote.teamSettings;
       const source = () => remote;
       saveSource = source;
@@ -188,7 +187,7 @@ export function installPresetCommand(ctx: PresetClientContext): void {
     saveSource = () => ctx.remote.teamSettings;
   }
   const catalogRemote = (): PresetCatalogRemote | undefined => {
-    // A guarded Remote getter can throw when an old Host lacks the namespace.
+    // A guarded Remote getter can throw when the Host lacks the namespace.
     try {
       const remote = catalogSource?.();
       return remote && typeof remote.list === 'function' ? remote : undefined;
@@ -219,7 +218,7 @@ export function installPresetCommand(ctx: PresetClientContext): void {
     return result.value.presets.filter(row => row.broken === undefined);
   };
   const ui: PopupSpec = {
-    kind: 'popupSelect', searchMode: 'fuzzy-label',
+    kind: 'popupSelect',
     searchLabels: () => ({ placeholder: t('search'), empty: t('empty'), noResults: t('noResults') }),
     async options({ sessionId }, signal) {
       signal.throwIfAborted();
@@ -283,4 +282,3 @@ export function installPresetCommand(ctx: PresetClientContext): void {
     label: () => t('preset'), description: () => t('description'), ui }));
   ctx.effect(() => () => { live = false; generation++; commands.dismiss('team-preset'); });
 }
-

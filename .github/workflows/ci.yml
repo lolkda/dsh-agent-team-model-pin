@@ -53,6 +53,13 @@ jobs:
           }
           echo "DSH_TEST_INSTALL_ROOT=${root}" >> "$GITHUB_ENV"
 
+      # Stock @deepseek-ai/dsh-subagent@0.4.0-rc.1 lacks the pre-publication
+      # child-setup seam Team presets rely on; dsh-dev-image applies this same
+      # pinned patch at build time. Without it preset-runtime tests skip and
+      # the skipped guard below fails the job.
+      - name: Apply the dsh-dev-image child-setup host patch
+        run: node scripts/apply-dsh-host-patch.mjs --root "${DSH_TEST_INSTALL_ROOT}"
+
       - name: Typecheck
         run: npm run typecheck
 
