@@ -76,7 +76,13 @@ try {
   }
   const peer = ctx.get('connection').createPeer({ principal: { kind: 'owner' }, interactions: 'none' });
   const baseUrl = `http://127.0.0.1:${ctx.get('webServer').port}`;
-  let page = await fetch(ctx.get('connection').authenticatedUrl(baseUrl), { redirect: 'manual', signal: AbortSignal.timeout(5000) });
+  // DSH 0.4 keeps the authenticated launch URL behind the public
+  // `webserver/entry-url` event instead of exposing it on Connection.
+  const entries = [];
+  ctx.emit('webserver/entry-url', baseUrl, entries);
+  const launchUrl = entries.find(entry => entry.open === true)?.url;
+  assert.ok(launchUrl, 'the host authentication plugin must publish an authenticated web entry URL');
+  let page = await fetch(launchUrl, { redirect: 'manual', signal: AbortSignal.timeout(5000) });
   if (page.headers.has('location')) {
     const cookie = page.headers.getSetCookie().map((value) => value.split(';')[0]).join('; ');
     page = await fetch(new URL(page.headers.get('location'), baseUrl), { headers: { cookie }, signal: AbortSignal.timeout(5000) });
@@ -94,11 +100,12 @@ try {
   };
   const acquire = async (id) => {
     const options = { provider, model: 'main-model', reasoningEffort: 'high' };
+    const agents = ctx.get('agents');
     const handle = phase === 'create'
-      ? await ctx.get('agentLoop').createAgent(ctx, {
+      ? await agents.create({
         sessionId: id, meta: { cwd: profileDir, agentPreset: 'cordis' }, agentOptions: options, setup,
       })
-      : await ctx.get('agentLoop').resume(ctx, { resumeSessionId: id, agentOptions: options, setup });
+      : await agents.resume({ resumeSessionId: id, agentOptions: options, setup });
     handles.push(handle);
     assert.equal(ctx.get('agentPresets').composedPreset(handle.agent.ctx), 'cordis');
     return handle.agent;

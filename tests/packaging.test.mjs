@@ -34,13 +34,43 @@ test('packaging: the browser artifact registers the exact package module without
 test('packaging: model-menu rows use shared React and the native model-options slot', async () => {
   assert.ok(pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-commands'));
   assert.ok(pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-model-selection'));
+  assert.ok(pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-input-trigger'));
+  assert.ok(!pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-input-trigger'));
   assert.ok(!pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-primitives'));
   assert.ok(!pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-layout'));
   const code = await readFile(new URL('../dist/client.js', import.meta.url), 'utf8');
   assert.match(code, /require\(["']react(?:-dom)?["']\)/);
   assert.match(code, /conversation\.input\.model\.options/);
-  assert.match(code, /popupFor/);
+  assert.match(code, /conversation\.input\.model\.pane/);
+  assert.doesNotMatch(code, /popupFor/);
   assert.doesNotMatch(code, /shell\.overlay|atmp-trigger|data-atmp-pane/);
+});
+
+test('packaging: only DSH 0.4 is declared and retired host patch files are not published', () => {
+  assert.equal(pkg.engines?.dsh, '^0.4.0-rc.1');
+  assert.equal(pkg.engines?.node, '^24.22.3 || >=26.13.1');
+  assert.ok(!pkg.files?.includes('patches'));
+  assert.equal(pkg.devDependencies?.['@deepseek-ai/dsh-experimental-agent-team'], undefined);
+  assert.equal(pkg.devDependencies?.['@deepseek-ai/dsh-experimental-tool-agent-team'], undefined);
+  assert.equal(pkg.devDependencies?.['@deepseek-ai/dsh-experimental-client-ui-agent-team'], undefined);
+  assert.equal(pkg.devDependencies?.['react'], '^19.3.1');
+});
+
+test('packaging: current docs identify the dsh-dev-image host patch instead of calling child setup stock-native', async () => {
+  for (const relative of ['../README.md', '../docs/PRESET-SPEC.md', '../docs/SPEC.md']) {
+    const text = await readFile(new URL(relative, import.meta.url), 'utf8');
+    assert.doesNotMatch(text, /DSH 0\.4 原生[^\n]{0,80}(?:childSetupVersion|registerChildSetup|child setup)/, relative);
+    assert.match(text, /dsh-dev-image/, `${relative} must name the host repository that carries the patch`);
+    assert.match(text, /dsh-subagent-child-setup-v1\.patch/, `${relative} must name the host patch`);
+  }
+});
+
+test('packaging: active source no longer declares retired DSH 0.2 compatibility APIs', async () => {
+  for (const name of await readdir(new URL('../src/', import.meta.url))) {
+    if (!/\.(?:ts|tsx)$/.test(name)) continue;
+    const text = await readFile(new URL(`../src/${name}`, import.meta.url), 'utf8');
+    assert.doesNotMatch(text, /tryMembership|snapshotEvents|agent\/request|popupFor|searchMode:\s*'fuzzy-label'/, name);
+  }
 });
 
 test('packaging: rebuilt dist contains no retired picker modules', async () => {

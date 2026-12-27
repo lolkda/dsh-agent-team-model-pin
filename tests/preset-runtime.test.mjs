@@ -2,57 +2,93 @@
 // Only model IO is stopped at the prepared request boundary; no paid API calls.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { pathToFileURL } from 'node:url';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Context } from '@deepseek-ai/cordis';
-import { Loader } from '@deepseek-ai/cordis-plugin-loader';
-import { AgentRegistry } from '@deepseek-ai/dsh-agent';
-import { AgentLoop } from '@deepseek-ai/dsh-agent-loop';
-import PresetRegistry from '@deepseek-ai/dsh-agent-preset-registry';
-import { SessionStore } from '@deepseek-ai/dsh-session';
-import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection';
-import * as JsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
-import { SessionQueryEngine } from '@deepseek-ai/dsh-session-query';
-import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt';
-import { ToolRuntime } from '@deepseek-ai/dsh-tools';
-import TeamService from '@deepseek-ai/dsh-experimental-agent-team';
-import * as TeamTools from '@deepseek-ai/dsh-experimental-tool-agent-team';
-import * as Spawn from '@deepseek-ai/dsh-subagent-spawn-in-process';
-import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { installTeamPresetRuntime } from '../src/preset-runtime.ts';
 import * as FullPlugin from '../src/index.ts';
-import { loadPatchedSubagent } from './fixtures/preset-host-extension.mjs';
+import { findDshInstallation } from './fixtures/dsh-installation.mjs';
+import { installedPackageFile } from './fixtures/installed-package.mjs';
+
+// A DSH 0.4 host with the dsh-dev-image pre-publication child setup patch is
+// required: stock `@deepseek-ai/dsh-subagent@0.4.0-rc.1` lacks
+// childSetupVersion/registerChildSetup. The suite loads the complete runtime
+// graph from the installation under test; mixing package instances breaks
+// scope identity inside the host.
+const installation = await findDshInstallation();
+const fromInstall = name => import(pathToFileURL(
+  installedPackageFile(installation, name, 'lib/index.js'),
+).href);
+const modules = installation === undefined ? {} : {
+  cordis: await fromInstall('@deepseek-ai/cordis'),
+  loader: await fromInstall('@deepseek-ai/cordis-plugin-loader'),
+  agent: await fromInstall('@deepseek-ai/dsh-agent'),
+  loop: await fromInstall('@deepseek-ai/dsh-agent-loop'),
+  presetRegistry: await fromInstall('@deepseek-ai/dsh-agent-preset-registry'),
+  sessionStore: await fromInstall('@deepseek-ai/dsh-session-store'),
+  sessionData: await fromInstall('@deepseek-ai/dsh-session-data-persisted'),
+  sessionProjection: await fromInstall('@deepseek-ai/dsh-session-projection'),
+  persistence: await fromInstall('@deepseek-ai/dsh-session-persistence-jsonl'),
+  query: await fromInstall('@deepseek-ai/dsh-session-query'),
+  systemPrompt: await fromInstall('@deepseek-ai/dsh-system-prompt'),
+  tools: await fromInstall('@deepseek-ai/dsh-tools'),
+  nativeTools: await fromInstall('@deepseek-ai/dsh-tool-registry-native'),
+  team: await fromInstall('@deepseek-ai/dsh-agent-team'),
+  teamTools: await fromInstall('@deepseek-ai/dsh-tool-agent-team'),
+  subagent: await fromInstall('@deepseek-ai/dsh-subagent'),
+  fork: await fromInstall('@deepseek-ai/dsh-subagent-fork-in-process'),
+  spawn: await fromInstall('@deepseek-ai/dsh-subagent-spawn-in-process'),
+  llm: await fromInstall('@deepseek-ai/dsh-llm'),
+};
+const { Context } = modules.cordis ?? {};
+const { Loader } = modules.loader ?? {};
+const { AgentRegistry } = modules.agent ?? {};
+const { AgentLoop } = modules.loop ?? {};
+const PresetRegistry = modules.presetRegistry?.default;
+const { SessionStore } = modules.sessionStore ?? {};
+const { PersistedSessionDataService } = modules.sessionData ?? {};
+const { SessionProjectionRegistry } = modules.sessionProjection ?? {};
+const JsonlPersistence = modules.persistence;
+const { SessionQueryEngine } = modules.query ?? {};
+const { SystemPrompt } = modules.systemPrompt ?? {};
+const { ToolRuntime } = modules.tools ?? {};
+const NativeTools = modules.nativeTools;
+const TeamService = modules.team?.default;
+const TeamTools = modules.teamTools;
+const SubagentRuntime = modules.subagent?.default;
+const Fork = modules.fork;
+const Spawn = modules.spawn;
+const { createUserMessage } = modules.llm ?? {};
+const presetSkip = typeof SubagentRuntime?.prototype?.registerChildSetup === 'function' ? false
+  : 'Requires a DSH 0.4 host with the dsh-dev-image childSetupVersion=1 host patch (set DSH_TEST_INSTALL_ROOT)';
+const testPreset = (name, options, fn) => test(name, { ...options, skip: presetSkip }, fn);
 
 const blocks = text => [{ type: 'text', text }];
 const tool = name => ({ name, description: name, parameters: { type: 'object', properties: {} },
   output: { schema: { type: 'string' }, render: (_args, value) => blocks(value) }, execute: async () => name });
-const own = agent => agent.session.snapshotEvents(agent.session.inheritedEventCount);
-const choices = agent => own(agent).filter(e => e.type === 'agent-preset/selected').map(e => e.data.agentPreset);
+const own = agent => agent.session.readEvents(agent.session.inheritedEventCount);
+const choices = async agent => (await own(agent)).filter(e => e.type === 'agent-preset/selected').map(e => e.data.agentPreset);
 const presetOf = (h, agent) => h.root.get('agentPresets').composedPreset(agent.ctx);
 
-async function harness(t, requested = 'beta', fullPlugin = false) {
+async function harness(t, requested = 'beta', fullPlugin = false, options = {}) {
   const home = await mkdtemp(join(tmpdir(), 'atmp-preset-team-'));
-  const extended = await loadPatchedSubagent();
   const root = new Context();
   const handles = [];
   t.after(async () => {
     for (const handle of handles.reverse()) await handle.dispose();
     await root.fiber.dispose();
-    await extended.dispose();
     await rm(home, { recursive: true, force: true });
   });
   const use = async (plugin, config) => { const fiber = await root.plugin(plugin, config); await fiber.await(); return fiber; };
   await use(Loader, { baseUrl: new URL('../', import.meta.url).href });
   await use(SessionStore);
+  await use(PersistedSessionDataService);
   await use(SessionProjectionRegistry);
   await use(AgentRegistry);
   await use(SystemPrompt);
   await use(ToolRuntime);
-  root.get('tools').setExecutor({
-    describe: () => ({ schemas: [], knownNames: new Set() }),
-    async execute() { return { results: [], additionalContexts: [], concluded: false }; },
-  });
+  await use(NativeTools, {});
   await use(JsonlPersistence, { root: join(home, 'sessions'), compression: 'none' });
   await use(SessionQueryEngine);
   const initialized = new Map();
@@ -97,15 +133,11 @@ async function harness(t, requested = 'beta', fullPlugin = false) {
   }
   await use(AgentLoop, {});
   root.provide('workingDirectory', { get: () => home, async ensure() { return home; }, async set() {} });
-  await use(extended.module.default, {});
+  await use(SubagentRuntime, {});
   await use(Spawn, { providerName: 'fresh' });
-  root.get('subagents').registerProvider({ name: 'fork', inheritsParentContext: true,
-    capabilities: { agentOptions: true, outputSchema: false, depthLimit: true, toolFilter: true, persona: true },
-    start() { throw new Error('one-shot is not used'); },
-    async prepareContinuable({ parent }) { return { seed: parent.session.snapshotEvents() }; },
-  });
-  await use(TeamService);
-  await use(TeamTools, { freshProvider: 'fresh', forkProvider: 'fork' });
+  await use(Fork, {});
+  await use(TeamService, { defaultEnabled: options.teamEnabled !== false });
+  await use(TeamTools, {});
   let policy = requested;
   let captures = 0;
   const selector = fullPlugin ? await use(FullPlugin, {
@@ -128,99 +160,115 @@ async function harness(t, requested = 'beta', fullPlugin = false) {
     holdIO = true;
   };
   let number = 0;
+  const activations = new Map();
   const spawn = async (context = 'fresh') => {
     const count = requests.length;
-    const result = await root.get('agentTeams').spawnTeammate(lead, { name: `worker-${++number}`, description: 'fixture worker',
-      prompt: blocks('work'), context, provider: context, signal: new AbortController().signal });
-    const child = root.get('agents').get(result.member.id);
+    const activation = await root.get('subagents').startActivation({
+      provider: context === 'fork' ? 'fork' : 'fresh',
+      label: 'fixture worker',
+      name: `worker-${++number}`,
+      prompt: blocks('work'),
+      parent: lead,
+      delivery: 'caller',
+      signal: new AbortController().signal,
+    });
+    activations.set(activation.childId, activation);
+    activation.result.catch(() => {});
+    const child = root.get('agents').get(activation.childId);
     assert.ok(child, 'child stays live until the captured model request is cancelled');
     await requestAfter(count);
     return child;
   };
   const resume = async child => {
     const id = child.id;
-    const name = root.get('agentTeams').listMembers(lead).find(row => row.id === id).name;
-    await root.get('subagents').drainChildren(lead, [id]);
+    const activation = activations.get(id);
+    assert.ok(activation, 'cold resume requires the spawned activation handle');
+    await activation.dispose();
+    activations.delete(id);
     assert.equal(root.get('agents').get(id), undefined);
     const count = requests.length;
-    await root.get('agentTeams').sendMessage(lead, { target: name, content: blocks('resume work'), signal: new AbortController().signal });
+    await root.get('subagents').sendMessage(lead, id, blocks('resume work'), { signal: new AbortController().signal });
     const restored = root.get('agents').get(id);
     assert.ok(restored);
     await requestAfter(count);
     return restored;
   };
-  return { root, home, initialized, requests, failures, stopIO, lead, selector, registrations, runLead, spawn, resume, requestAfter,
+  return { root, home, initialized, requests, failures, stopIO, lead, selector, registrations, runLead, spawn, resume, requestAfter, activations,
     captures: () => captures, setPolicy: value => { policy = value; } };
 }
 
-test('real Team fresh: target preset initializes before publication; tools, delegation and Lead stay isolated', { timeout: 15000 }, async t => {
+testPreset('real Team fresh: target preset initializes before publication; tools, delegation and Lead stay isolated', { timeout: 15000 }, async t => {
   const h = await harness(t);
   const child = await h.spawn();
   assert.equal(presetOf(h, child), 'beta');
   assert.equal(presetOf(h, h.lead), 'alpha');
   assert.deepEqual(h.initialized.get(child.id), ['beta']);
   assert.deepEqual(h.initialized.get(h.lead.id), ['alpha']);
-  assert.deepEqual(choices(child), ['beta']);
+  assert.deepEqual(await choices(child), ['beta']);
   const tools = h.root.get('tools');
   assert.ok(tools.get('probe_beta', child));
   assert.equal(tools.get('probe_alpha', child), undefined);
-  assert.ok(tools.get('send_message', child), 'real Host-level Team tools survive target preset binding');
+  assert.ok(tools.get('team_task_create', child), 'real Host-level Team tools survive target preset binding');
   const text = h.requests.at(-1).messages.flatMap(m => m.content.filter(b => b.type === 'text').map(b => b.text)).join('\n');
   assert.match(text, /PRESET=beta/);
   assert.doesNotMatch(text, /PRESET=alpha/);
-  assert.ok(own(child).some(e => e.type === 'approval/policy' && e.data.policy === 'never'));
-  assert.ok(own(child).some(e => e.type === 'sandbox/mode' && e.data.mode === 'read-only'));
-  assert.ok(own(child).some(e => e.type === 'permission/preset' && e.data.preset === 'auto'));
+  const childEvents = await own(child);
+  assert.ok(childEvents.some(e => e.type === 'approval/policy' && e.data.policy === 'never'));
+  assert.ok(childEvents.some(e => e.type === 'sandbox/mode' && e.data.mode === 'read-only'));
+  assert.ok(childEvents.some(e => e.type === 'permission/preset' && e.data.preset === 'auto'));
   assert.ok(h.failures.every(e => e === h.stopIO));
 });
 
-test('real Team fork: inherited history is preserved but only child-owned preset controls new initialization', { timeout: 15000 }, async t => {
+testPreset('real Team fork: inherited history is preserved but only child-owned preset controls new initialization', { timeout: 15000 }, async t => {
   const h = await harness(t);
   h.lead.session.append('agent-preset/selected', { agentPreset: 'alpha' });
   await h.runLead();
   const child = await h.spawn('fork');
   assert.ok(child.session.inheritedEventCount > 0);
-  const inherited = child.session.snapshotEvents().slice(0, child.session.inheritedEventCount);
+  const inherited = (await child.session.readEvents()).slice(0, child.session.inheritedEventCount);
   assert.ok(inherited.some(e => e.type === 'agent-preset/selected' && e.data.agentPreset === 'alpha'));
   assert.ok(inherited.some(e => e.type === 'turn/end'));
   assert.equal(presetOf(h, child), 'beta');
   assert.deepEqual(h.initialized.get(child.id), ['beta']);
-  assert.deepEqual(choices(child), ['beta']);
+  assert.deepEqual(await choices(child), ['beta']);
 });
 
-test('real Team cold resume: policy changes affect future children only; native restore works after plugin removal', { timeout: 15000 }, async t => {
+testPreset('real Team cold resume: policy changes affect future children only; native restore works after plugin removal', { timeout: 15000 }, async t => {
   const h = await harness(t);
-  let first = await h.spawn();
+  const first = await h.spawn();
   h.setPolicy('gamma');
   const second = await h.spawn();
   assert.equal(presetOf(h, second), 'gamma');
   assert.equal(presetOf(h, first), 'beta');
   const captures = h.captures();
-  first = await h.resume(first);
+  const restoredFirst = await h.resume(first);
   assert.equal(h.captures(), captures, 'cold resume never consults current creation policy');
-  assert.equal(presetOf(h, first), 'beta');
-  assert.deepEqual(choices(first), ['beta']);
-  assert.deepEqual(h.initialized.get(first.id), ['beta', 'beta']);
+  assert.equal(presetOf(h, restoredFirst), 'beta');
+  assert.deepEqual(await choices(restoredFirst), ['beta']);
+  assert.deepEqual(h.initialized.get(restoredFirst.id), ['beta', 'beta']);
+  const removedPluginChild = await h.spawn();
   await h.selector.dispose();
-  first = await h.resume(first);
-  assert.equal(presetOf(h, first), 'beta', 'native host patch owns restoration even without selecting plugin');
-  assert.deepEqual(choices(first), ['beta']);
-  assert.ok(h.root.get('tools').get('send_message', first));
+  const restoredWithoutPlugin = await h.resume(removedPluginChild);
+  assert.equal(presetOf(h, restoredWithoutPlugin), 'gamma', 'native restoration runs without the selector plugin');
+  assert.deepEqual(await choices(restoredWithoutPlugin), ['gamma']);
+  assert.ok(h.root.get('tools').get('team_task_create', restoredWithoutPlugin));
 });
 
-test('real Team follow pins inherited identity; unknown preset fails creation without model IO', { timeout: 15000 }, async t => {
+testPreset('real Team follow pins inherited identity; unknown preset fails creation without model IO', { timeout: 15000 }, async t => {
   const h = await harness(t, null);
   const child = await h.spawn();
   assert.equal(presetOf(h, child), 'alpha');
-  assert.deepEqual(choices(child), ['alpha']);
+  assert.deepEqual(await choices(child), ['alpha']);
   h.setPolicy('missing-preset');
   const count = h.requests.length;
+  const liveBefore = h.root.get('agents').list().map(agent => agent.id).sort();
   await assert.rejects(h.spawn(), /preset|预设/i);
   assert.equal(h.requests.length, count);
-  assert.equal(h.root.get('agentTeams').listMembers(h.lead).at(-1).status, 'failed');
+  assert.deepEqual(h.root.get('agents').list().map(agent => agent.id).sort(), liveBefore,
+    'a rejected creation must not leave another live Agent');
 });
 
-test('real Team preset choice is frozen before later setup callbacks change future policy', { timeout: 15000 }, async t => {
+testPreset('real Team preset choice is frozen before later setup callbacks change future policy', { timeout: 15000 }, async t => {
   const h = await harness(t);
   let changed = false;
   h.root.get('subagents').registerChildSetup(() => {
@@ -228,15 +276,18 @@ test('real Team preset choice is frozen before later setup callbacks change futu
   });
   const first = await h.spawn();
   assert.equal(presetOf(h, first), 'beta');
-  assert.deepEqual(choices(first), ['beta']);
+  assert.deepEqual(await choices(first), ['beta']);
   const second = await h.spawn();
   assert.equal(presetOf(h, second), 'gamma');
 });
 
-test('real Team missing persisted preset refuses cold resume instead of changing identity', { timeout: 15000 }, async t => {
+testPreset('real Team missing persisted preset refuses cold resume instead of changing identity', { timeout: 15000 }, async t => {
   const h = await harness(t);
   const child = await h.spawn();
-  await h.root.get('subagents').drainChildren(h.lead, [child.id]);
+  const activation = h.activations.get(child.id);
+  assert.ok(activation);
+  await activation.dispose();
+  h.activations.delete(child.id);
   await h.registrations.get('beta')();
   h.setPolicy('gamma');
   const count = h.requests.length;
@@ -249,28 +300,28 @@ test('real Team missing persisted preset refuses cold resume instead of changing
   assert.equal(presetOf(h, h.lead), 'alpha');
 });
 
-test('real ordinary continuable subagent is not affected by Team creation policy', { timeout: 15000 }, async t => {
-  const h = await harness(t);
+testPreset('real ordinary continuable subagent is not affected by Team creation policy', { timeout: 15000 }, async t => {
+  const h = await harness(t, 'beta', false, { teamEnabled: false });
   const count = h.requests.length;
-  const result = await h.root.get('subagents').startActivation({ delivery: 'parent', provider: 'fresh', label: 'ordinary child',
-    request: { parent: h.lead, prompt: blocks('ordinary') }, signal: new AbortController().signal });
+  const result = await h.root.get('subagents').startActivation({ delivery: 'caller', provider: 'fresh', label: 'ordinary child',
+    prompt: blocks('ordinary'), parent: h.lead, signal: new AbortController().signal });
   const child = h.root.get('agents').get(result.childId);
   await h.requestAfter(count);
   assert.ok(child);
   assert.equal(presetOf(h, child), 'alpha');
   assert.deepEqual(h.initialized.get(child.id), ['alpha']);
-  assert.deepEqual(choices(child), []);
+  assert.deepEqual(await choices(child), []);
   assert.equal(h.captures(), 0);
-  assert.equal(h.root.get('agentTeams').tryMembership(child), undefined);
+  assert.equal(h.root.get('agentTeams').isEnabled(h.root.get('subagents').rootOf(child)), false);
 });
 
 
-test('complete plugin: creation preset and request-time model/effort pins coexist on real Team child', { timeout: 15000 }, async t => {
+testPreset('complete plugin: creation preset and request-time model/effort pins coexist on real Team child', { timeout: 15000 }, async t => {
   const h = await harness(t, 'beta', true);
   const child = await h.spawn();
   assert.equal(presetOf(h, child), 'beta');
   assert.deepEqual(h.initialized.get(child.id), ['beta']);
-  assert.deepEqual(choices(child), ['beta']);
+  assert.deepEqual(await choices(child), ['beta']);
   const request = h.requests.at(-1);
   assert.equal(request.provider, 'pinned');
   assert.equal(request.model, 'team-model');

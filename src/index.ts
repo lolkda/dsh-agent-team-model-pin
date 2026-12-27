@@ -17,7 +17,6 @@ import { appendFile, mkdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
-  applyTeamPin,
   assertRouteSelectable,
   describePin,
   mutationFor,
@@ -37,7 +36,7 @@ import { resolveTeamMembership } from './team-membership.ts';
 import type { TeamMembership } from './team-membership.ts';
 
 /**
- * settings 命名空间 = Loader 入口 id（SPEC 5.4 的 rc.1 形态）。
+ * settings 命名空间 = Loader 入口 id（SPEC 5.4 的 DSH 0.4 形态）。
  * `cordis.patch.yml` 用的就是这个 id，也是 `entryId()` 在 fiber 不可用时的回退值。
  */
 const SETTINGS_NS = 'agent-team-model-pin';
@@ -62,14 +61,14 @@ interface AgentLike {
   ctx?: Context;
   session?: { requestHeader(): { config: LlmCallConfigLike } | undefined };
   options?: Partial<LlmCallConfigLike>;
-  /** DSH 0.2.2+ Agent-owned model selection; absent on older structural drivers. */
+  /** DSH 0.4 Agent-owned model selection. */
   model?: SyncAgent['model'];
 }
 
-/** Resolved Team membership, cross-version (SPEC 3). */
+/** Resolved Team membership (SPEC 3). */
 type MembershipLike = TeamMembership<AgentLike>;
 
-/** `agent/request` 瀑布的调用配置（SPEC 3）。 */
+/** 模型调用配置（SPEC 3）。 */
 interface LlmCallConfigLike {
   provider: string;
   model: string;
@@ -82,7 +81,7 @@ interface LlmCallConfigLike {
 /** settings 段落内的 per-session 钉表。 */
 type PinDict = Record<string, Pin>;
 
-/** One redacted settings form descriptor as the rc.1 service describes it. */
+/** One redacted settings form descriptor as the DSH 0.4 service describes it. */
 interface SettingsDescriptorLike {
   ns: string;
   base?: unknown;
@@ -92,13 +91,12 @@ interface SettingsDescriptorLike {
 }
 
 /**
- * The rc.1 `ctx.settings` surface this plugin uses.
+ * The DSH 0.4 `ctx.settings` surface this plugin uses.
  *
- * DSH 0.1.7-rc.1 replaced the per-plugin `installSection` registration with
- * schema-derived configuration forms: a plugin's exported `Config` is the form,
- * the profile entry id is the namespace, and only `volatile` fields are
- * projected and writable at runtime. `describe()` is synchronous and
- * `mutate()` writes path-addressed edits into the profile entry.
+ * DSH derives a plugin's settings form from its exported `Config`: the profile
+ * entry id is the namespace, and only `volatile` fields are projected and
+ * writable at runtime. `describe()` is synchronous and `mutate()` writes
+ * path-addressed edits into the profile entry.
  */
 interface SettingsLike {
   describe?(): SettingsDescriptorLike[];
@@ -123,25 +121,13 @@ interface CommandDefinitionLike {
   handler: (invocation: CommandInvocationLike) => CommandResultLike | Promise<CommandResultLike>;
 }
 
-/** 瀑布监听器。 */
-type RequestListener = (
-  payload: { agent: AgentLike; turn: number; step: number; signal: AbortSignal },
-  next: () => Promise<LlmCallConfigLike>,
-) => Promise<LlmCallConfigLike>;
-
 /** 插件上下文（只声明本插件用到的成员）。 */
 interface PluginCtx {
   logger: { warn(format: unknown, ...params: unknown[]): void };
-  agentTeams?: {
-    tryMembership?(agent: AgentLike): MembershipLike | undefined;
-    isEnabled?(agent: AgentLike): boolean;
-  };
   provide(name: string, value: unknown): unknown;
-  inject(deps: string[], callback: (child: { settings?: SettingsLike; get?(name: string): unknown }) => void | (() => void)): unknown;
   get(name: string): unknown;
-  on(event: string, listener: RequestListener): () => void;
   effect(callback: () => unknown): unknown;
-  /** Loader fiber owning this plugin; its entry id is the rc.1 settings namespace. */
+  /** Loader fiber owning this plugin; its entry id is the settings namespace. */
   fiber?: { entry?: { options?: { id?: string } } };
 }
 
@@ -201,7 +187,7 @@ export interface PluginConfig {
 
 /**
  * One session-keyed pin entry. The fields stay ordinary; the *owning* node is
- * volatile, which is the unit rc.1 projects into a form and commits in place.
+ * volatile, which is the unit DSH projects into a form and commits in place.
  */
 function pinSchema(): ReturnType<typeof z.object> {
   return z.object({
@@ -214,11 +200,11 @@ function pinSchema(): ReturnType<typeof z.object> {
 }
 
 /**
- * The plugin's rc.1 configuration schema.
+ * The plugin's DSH 0.4 configuration schema.
  *
- * DSH 0.1.7-rc.1 derives a plugin's settings form from this export: only
+ * DSH 0.4 derives a plugin's settings form from this export: only
  * `volatile` fields appear in the form, are writable through
- * `settings.mutate`/`remote.settings.mutate`, and are committed into the
+ * `settings.mutate`/`remote:settings.mutate`, and are committed into the
  * running fiber without a remount. The profile entry id declared by
  * `cordis.patch.yml` (`agent-team-model-pin`) is the settings namespace, so the
  * `sessions` dict here is both the composition layer and the runtime store.
@@ -320,7 +306,7 @@ export const inject = ['agentTeams'];
 
 /**
  * 安装插件：归一化配置、安装 settings 段落、发布 Team 设置 RPC、
- * 安装 Agent 作用域的官方选择器；仅无作用域旧驱动使用全局兼容监听，命中时追加审计。
+ * 安装 Agent 作用域的官方模型选择器与预设运行时。
  * @param ctx 插件上下文（`agentTeams` 与 `commands` 已注入）。
  * @param config 组合配置（任意形态；非法值只告警不抛）。
  */
@@ -338,31 +324,6 @@ export function apply(ctx: PluginCtx, config: unknown): void {
   // references); a direct `apply` call may hand over plain values instead.
   const raw: Partial<Record<keyof PluginConfig, unknown>> =
     config !== null && typeof config === 'object' ? (config as Record<string, unknown>) : {};
-
-  // `subagents` is optional at load time so minimal hosts and rc.1 profiles
-  // still activate. Resolve it lazily through an injected child scope for the
-  // rc.2 tree-membership path; the legacy agentTeams roster works without it.
-  let subagentScope: { get(name: string): unknown } | undefined;
-  ctx.inject(['subagents'], (child) => {
-    const scope = child as unknown as { get(name: string): unknown };
-    subagentScope = scope;
-    return () => { if (subagentScope === scope) subagentScope = undefined; };
-  });
-  let agentScope: { get(name: string): unknown } | undefined;
-  ctx.inject(['agents'], (child) => {
-    const scope = child as unknown as { get(name: string): unknown };
-    agentScope = scope;
-    return () => { if (agentScope === scope) agentScope = undefined; };
-  });
-  const membershipHost = {
-    get(name: string): unknown {
-      if (name === 'subagents') return subagentScope?.get(name);
-      if (name === 'agents') return agentScope?.get(name);
-      const injected = ctx.get(name);
-      if (injected !== undefined) return injected;
-      try { return (ctx as unknown as Record<string, unknown>)[name]; } catch { return undefined; }
-    },
-  };
 
   /**
    * Effective scope, read live. A volatile `scope` field can be rewritten by a
@@ -423,9 +384,9 @@ export function apply(ctx: PluginCtx, config: unknown): void {
   /**
    * Effective per-session store, read live.
    *
-   * In rc.1 the Loader-resolved entry config already merges the composition
-   * layer with the profile override, so this single read is the effective layer
-   * and a settings write is visible on the very next prompt assembly.
+   * The Loader-resolved entry config already merges the composition layer with
+   * the profile override, so this single read is the effective layer and a
+   * settings write is visible on the very next prompt assembly.
    */
   const liveSessions = (): PinDict => safeNormalizeSessions(configValue(raw.sessions), 'sessions', 'sessions');
 
@@ -440,10 +401,10 @@ export function apply(ctx: PluginCtx, config: unknown): void {
     }
   }
 
-  /* ---------- 2. rc.1 settings：入口配置即运行期存储 ---------- */
+  /* ---------- 2. settings：入口配置即运行期存储 ---------- */
 
   /**
-   * The rc.1 settings namespace is the Loader entry id that owns this plugin.
+   * The settings namespace is the Loader entry id that owns this plugin.
    * `cordis.patch.yml` declares `agent-team-model-pin`, so the fallback keeps a
    * deployment that mounts the plugin without a profile patch addressable.
    */
@@ -578,7 +539,7 @@ export function apply(ctx: PluginCtx, config: unknown): void {
         : `Composition 层 sessions= ${describePin(baseline.sessions[sessionId])}`,
       ...(baseline === undefined ? [] : [`Composition 层 defaults=${describePin(baseline.defaults)}`]),
       '解析顺序（就近优先）：运行期 > Composition.sessions > Composition.defaults，且为字段级合并。',
-      '说明：rc.1 把运行期钉写进本插件的 profile 入口配置（命名空间 agent-team-model-pin）；clear 只撤销该覆盖，Composition 基线随之重新生效。',
+      '说明：DSH 把运行期钉写进本插件的 profile 入口配置（命名空间 agent-team-model-pin）；clear 只撤销该覆盖，Composition 基线随之重新生效。',
     ].join('\n');
   };
 
@@ -597,7 +558,7 @@ export function apply(ctx: PluginCtx, config: unknown): void {
 
         let membership: MembershipLike | undefined;
         try {
-          membership = resolveTeamMembership(membershipHost, agent);
+          membership = resolveTeamMembership(ctx, agent);
         } catch (error) {
           warnOnce('command-membership', `agent-team-model-pin: 团队成员判定失败，按非成员处理：${errorText(error)}`);
         }
@@ -693,14 +654,14 @@ export function apply(ctx: PluginCtx, config: unknown): void {
   // Independent paths: model/effort writes and clear never erase the preset choice.
   let refreshModelSync: () => void = () => {};
   const readPreset = (leadId: string) => resolvePresetPolicy(configValue(raw.presetDefault), configValue(raw.presetSessions), leadId);
-  installTeamSettingsRpc(ctx, { model: modelCommand.handler, preset: createPresetCommand(membershipHost, entryId).handler });
-  installTeamPresetRuntime(ctx as unknown as Context, readPreset, membershipHost);
+  installTeamSettingsRpc(ctx, { model: modelCommand.handler, preset: createPresetCommand(ctx, entryId).handler });
+  installTeamPresetRuntime(ctx as unknown as Context, readPreset);
 
-  /* ---------- 5. Scoped prompt/request selection and legacy compatibility ---------- */
+  /* ---------- 5. Agent-owned model selection ---------- */
 
   const synchronized = installTeamModelSync(ctx as unknown as Context, (agent) => {
     try {
-      const membership = resolveTeamMembership(membershipHost, agent);
+      const membership = resolveTeamMembership(ctx, agent);
       const sessionId = membership?.root.id ?? agent.id;
       const pin = effectivePin(sessionId, membership?.role);
       if (pin === undefined && membership?.role !== 'teammate') return undefined;
@@ -723,47 +684,4 @@ export function apply(ctx: PluginCtx, config: unknown): void {
       role: policy.role, from: routeOf(from), to: routeOf(to) });
   });
   refreshModelSync = synchronized.refresh;
-
-  ctx.on('agent/request', async ({ agent }, next) => {
-    if (synchronized.has(agent)) return next();
-    // Older/nonstandard drivers without an Agent-scoped Context keep their
-    // request-only contract; the standard Loop is owned by the selector above.
-    const config = await next();
-    // DSH 0.2.2's standard Loop fixes provider/model/effort at step
-    // preparation and rejects any later `agent/request` change. An Agent that
-    // owns the new Model API is therefore handled only by model selection;
-    // never rewrite its request config here.
-    if (agent.model !== undefined) return config;
-    let membership: MembershipLike | undefined;
-    let sessionId = agent.id;
-    let pin: Pin | undefined;
-    try {
-      membership = resolveTeamMembership(membershipHost, agent);
-      sessionId = membership?.root?.id ?? agent.id;
-      pin = effectivePin(sessionId, membership?.role);
-    } catch (error) {
-      warnOnce('request', `agent-team-model-pin: 团队成员判定失败，本次不改写：${errorText(error)}`);
-      return config;
-    }
-    if (pin === undefined && membership?.role !== 'teammate') return config;
-    let pinned: LlmCallConfigLike;
-    try {
-      const root = membership?.role === 'teammate' ? membership.root : undefined;
-      const leader = root?.session?.requestHeader()?.config ?? root?.options;
-      pinned = applyTeamPin(config, pin, leader);
-      if (pin === undefined && pinned === config) return config;
-    } catch (error) {
-      warnOnce('apply', `agent-team-model-pin: 钉应用失败，本次不改写：${errorText(error)}`);
-      return config;
-    }
-    audit({
-      at: new Date().toISOString(),
-      sessionId,
-      agentId: agent.id,
-      role: membership?.role,
-      from: routeOf(config),
-      to: routeOf(pinned),
-    });
-    return pinned;
-  });
 }

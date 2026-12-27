@@ -17,8 +17,8 @@ await build({
   logLevel: 'info',
 });
 
-// The bundle's Web-enabled Host entry is a distinct module from the legacy
-// Host-only export. Both are generated from the same tested source.
+// The bundle's Web-enabled Host entry is a distinct module from the Host-only
+// export. Both are generated from the same tested source.
 await build({
   entryPoints: ['src/index.ts'],
   outfile: 'dist/web.js',

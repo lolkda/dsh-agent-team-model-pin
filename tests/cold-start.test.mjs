@@ -34,6 +34,8 @@ async function stageProfile(t, withPlugin) {
   // registry moved to `@deepseek-ai/dsh-agent-preset-registry` with a
   // `{ default, selectedDefault, modeSelectionEnabled }` config.
   await writeFile(join(profile, 'cordis.patch.yml'), JSON.stringify([{ insert: [
+    { id: 'session', name: '@deepseek-ai/dsh-session-store' },
+    { id: 'session-data', name: '@deepseek-ai/dsh-session-data-persisted' },
     { id: 'system-prompt', name: '@deepseek-ai/dsh-system-prompt', config: {} },
     { id: 'session-projection', name: '@deepseek-ai/dsh-session-projection' },
     { id: 'agents', name: '@deepseek-ai/dsh-agent' },
@@ -47,7 +49,7 @@ async function stageProfile(t, withPlugin) {
   ] }]));
   await writeFile(join(profile, 'fixture-io.mjs'), `
     export function apply(ctx) {
-      ctx.provide('agentTeams', { tryMembership() { return undefined; } });
+      ctx.provide('agentTeams', { isEnabled() { return false; } });
       ctx.provide('commands', { register() { return () => {}; } });
     }
   `);

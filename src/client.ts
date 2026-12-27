@@ -3,7 +3,7 @@ import { presetDisplayText } from '@deepseek-ai/dsh-agent-preset-registry/displa
 import { applyTeamPin } from './pin.ts';
 import { installPresetCommand } from './preset-client.ts';
 import type { PresetClientContext } from './preset-client.ts';
-import { TeamMenuController, TeamSettingsRows, teamMenuLocale } from './team-menu.tsx';
+import { TeamMenuController, teamPaneKey, TeamSettingsPane, TeamSettingsRows, teamMenuLocale } from './team-menu.tsx';
 import type { TeamMenuContext } from './team-menu-data.ts';
 import { TEAM_SETTINGS_REMOTE } from './team-settings-remote.ts';
 import type { TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol';
@@ -21,7 +21,6 @@ interface SelectOption {
 }
 interface PopupSpec {
   kind: 'popupSelect';
-  searchMode: 'fuzzy-label';
   searchLabels(): { placeholder: string; empty: string; noResults: string };
   options(session: SessionContext, signal: AbortSignal): Promise<readonly SelectOption[]>;
   onSelect(option: SelectOption, session: SessionContext): Promise<void>;
@@ -52,7 +51,6 @@ interface ClientContext {
   commandUi: {
     register(command: CommandRegistration): () => void;
     dismiss(name: string): void;
-    popupFor?(ctx: unknown): { open(...args: unknown[]): void } | undefined;
   };
   inputTriggers: { registerSource(source: { trigger: '/'; name: string; showGroupTitle: false; candidates(): Promise<never[]>; onPick(): undefined; matchEnter(session: SessionContext, line: string, signal: AbortSignal): Promise<undefined> }): () => void };
   modelDirectories: { directoryFor(sessionId: string): Directory };
@@ -103,7 +101,7 @@ const en: typeof zh = {
 
 export const name = `agent-team-model-pin-ui-${CLIENT_VERSION}`;
 // Native directory creation and settings each need their qualified RPC service.
-export const inject = ['commandUi', 'inputTriggers', 'locale', 'modelDirectories', 'sessions', 'remote', 'remote.settings'];
+export const inject = ['commandUi', 'inputTriggers', 'locale', 'modelDirectories', 'sessions', 'remote', 'remote:settings'];
 
 /** Register native popup policies without installing a component or stylesheet. */
 export function apply(ctx: ClientContext): void {
@@ -129,17 +127,17 @@ export function apply(ctx: ClientContext): void {
   let menuAgentPresets: TeamMenuContext['remote']['agentPresets'];
   let menuTeamSettings: TeamMenuContext['remote']['teamSettings'];
   if (ctx.inject) {
-    ctx.inject(['remote.settings'], child => {
+    ctx.inject(['remote:settings'], child => {
       const remote = (child.remote as unknown as TeamMenuContext['remote']).settings;
       menuSettings = remote;
       child.effect(() => () => { menuSettings = undefined; });
     });
-    ctx.inject(['remote.agentPresets'], child => {
+    ctx.inject(['remote:agentPresets'], child => {
       const remote = (child.remote as unknown as TeamMenuContext['remote']).agentPresets;
       menuAgentPresets = remote;
       child.effect(() => () => { menuAgentPresets = undefined; });
     });
-    ctx.inject(['remote.teamSettings'], child => {
+    ctx.inject(['remote:teamSettings'], child => {
       const remote = (child.remote as unknown as TeamMenuContext['remote']).teamSettings;
       menuTeamSettings = remote;
       child.effect(() => () => { menuTeamSettings = undefined; });
@@ -152,13 +150,13 @@ export function apply(ctx: ClientContext): void {
   }
   const menuRemote: TeamMenuContext['remote'] = {
     get settings() {
-      if (menuSettings === undefined) throw new Error('remote.settings is unavailable');
+      if (menuSettings === undefined) throw new Error('remote:settings is unavailable');
       return menuSettings;
     },
     get agentPresets() { return menuAgentPresets; },
     get teamSettings() { return menuTeamSettings; },
   };
-  const menu = new TeamMenuController({ remote: menuRemote, sessions: ctx.sessions, modelDirectories: ctx.modelDirectories, commandUi: ctx.commandUi }, menuLabels, displayPreset);
+  const menu = new TeamMenuController({ remote: menuRemote, sessions: ctx.sessions, modelDirectories: ctx.modelDirectories }, menuLabels, displayPreset);
   ctx.inject?.(['slots'], child => {
     child.effect(() => {
       const slots = child.slots;
@@ -167,8 +165,16 @@ export function apply(ctx: ClientContext): void {
         name: 'conversation.input.model.options', id: 'agent-team-model-pin-settings', locale: 'agentTeamMenu',
         inject: () => ({ controller: menu }),
       }, TeamSettingsRows));
+      const offPanes = slots.inject('conversation.input.model.pane', () => (['preset', 'model', 'effort'] as const).map(kind =>
+        slots.register({
+          name: 'conversation.input.model.pane', key: teamPaneKey(kind), locale: 'agentTeamMenu',
+          inject: () => ({ controller: menu, kind }),
+        }, TeamSettingsPane)));
       return () => {
         if (typeof offRows === 'function') offRows();
+        if (Array.isArray(offPanes)) for (const dispose of offPanes) {
+          if (typeof dispose === 'function') dispose();
+        }
       };
     });
   });
@@ -190,7 +196,6 @@ export function apply(ctx: ClientContext): void {
 
   const makeSpec = (kind: 'model' | 'effort'): PopupSpec => ({
     kind: 'popupSelect',
-    searchMode: 'fuzzy-label',
     searchLabels: () => ({ placeholder: t(kind === 'model' ? 'searchModel' : 'searchEffort'), empty: t('empty'), noResults: t('noResults') }),
     async options({ sessionId }, signal) {
       signal.throwIfAborted();

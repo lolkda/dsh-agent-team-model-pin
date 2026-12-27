@@ -26,7 +26,7 @@ async function harness(t, composition = { scope: 'teammates', defaults: {}, sess
   // 插件 inject 的是 agentTeams/commands；没有它们 fiber 会一直 pending，
   // 也就不会被 SettingsForms 投影成可配置入口。
   await root.plugin({ name: 'atmp-settings-deps', apply(owner) {
-    owner.provide('agentTeams', { tryMembership: () => undefined });
+    owner.provide('agentTeams', { isEnabled: () => false });
     owner.provide('subagents', {});
     owner.provide('commands', { register: () => () => {} });
   } });

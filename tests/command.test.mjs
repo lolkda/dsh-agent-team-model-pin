@@ -1,5 +1,5 @@
-// 命令 handler 与 agent/request 监听的假 ctx 测试（SPEC v1：§5.2 装配、§5.3 配置、§5.4 存储、
-// §5.5 审计、§4 R1/R3/R4/R6/R6b、§"失败与边界"表）。
+// 命令 handler 的假 ctx 测试（SPEC v1：§5.2 装配、§5.3 配置、§5.4 存储、
+// §4 R1/R3/R4/R6/R6b、§"失败与边界"表）。
 //
 // 零依赖：只用 node:test + node:assert/strict，假 ctx 全部手写（不使用任何 mock 框架）。
 // 覆盖目标：让 src/index.ts 的 handler 函数体与请求监听器真正被执行，
@@ -54,7 +54,6 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * @param {object} [options]
  * @param {object} [options.config] 传给 apply 的组合配置。
  * @param {boolean} [options.withSettings] false → `ctx.inject(['settings'], …)` 不回调、`ctx.get('settings')` 为 undefined。
- * @param {boolean} [options.membershipThrows] true → `agentTeams.tryMembership` 抛错。
  * @param {boolean} [options.withLlm] false → `ctx.get('llm')` 为 undefined。
  * @param {string} [options.auditPath] 审计文件路径（默认落在本次用例自己的临时目录）。
  * @returns 假宿主句柄（含记录数组与清理函数）。
@@ -77,15 +76,13 @@ function makeHarness(options = {}) {
   const auditPath = options.auditPath ?? join(dir, 'audit.jsonl');
   const withSettings = options.withSettings !== false;
   const withDescribe = options.withDescribe !== false;
-  const membershipThrows = options.membershipThrows === true;
-
   const warnings = [];
   const mutateCalls = [];
   const commandDefinitions = new Map();
   const services = new Map();
-  const listeners = [];
   const injectCalls = [];
   const effects = [];
+  const listeners = [];
 
   // rc.1 模型：Composition 层 = cordis.patch.yml 的入口配置；运行期层 = profile 覆盖。
   // Loader 把两层合并后写进 volatile 引用，插件每次读取都拿到有效层。
@@ -145,12 +142,6 @@ function makeHarness(options = {}) {
     logger: {
       warn: (...args) => warnings.push(args.map((a) => (a instanceof Error ? a.message : String(a))).join(' ')),
     },
-    agentTeams: {
-      tryMembership: (agent) => {
-        if (membershipThrows) throw new Error('roster unavailable');
-        return MEMBERS.get(agent.id);
-      },
-    },
     provide(name, value) { services.set(name, value); },
     commands: {
       register(definition) {
@@ -161,20 +152,30 @@ function makeHarness(options = {}) {
     inject(deps, callback) {
       injectCalls.push(deps);
       if (withSettings && deps.includes('settings')) callback({ settings });
+      if (deps.includes('subagents')) callback(ctx);
       return () => {};
     },
     get(serviceName) {
       if (services.has(serviceName)) return services.get(serviceName);
       if (serviceName === 'settings') return withSettings ? settings : undefined;
       if (serviceName === 'llm') return options.withLlm === false ? undefined : llm;
+      if (serviceName === 'agentTeams') return { isEnabled: root => root.id === LEAD_ID };
+      if (serviceName === 'agents') return {
+        list: () => [teammateAgent, leadAgent, strangerAgent],
+        get: id => [teammateAgent, leadAgent, strangerAgent].find(agent => agent.id === id),
+      };
+      if (serviceName === 'subagents') return {
+        rootOf: agent => agent.id === teammateAgent.id ? leadAgent : agent.id === strangerAgent.id ? { id: 'outside-root' } : agent,
+        namesOf: agent => ({ self: agent.id === teammateAgent.id ? 'lead/teammate-1' : agent.id === LEAD_ID ? 'lead' : agent.id }),
+      };
       return undefined;
-    },
-    on(event, listener) {
-      listeners.push({ event, listener });
-      return () => {};
     },
     effect(callback) {
       effects.push(callback());
+      return () => {};
+    },
+    on(event, listener) {
+      listeners.push({ event, listener });
       return () => {};
     },
     // rc.1：Loader fiber 的入口 id 就是 settings 命名空间。
@@ -206,20 +207,6 @@ function makeHarness(options = {}) {
   const invoke = (agent, rawInput) =>
     command().handler({ agent, rawInput, signal: new AbortController().signal });
 
-  /** 走一遍 agent/request 瀑布：next() 返回继承路由。 */
-  let requestCount = 0;
-  const request = async (agent) => {
-    const entries = listeners.filter((entry) => entry.event === 'agent/request');
-    assert.equal(entries.length, 1, `agent/request 监听器应恰好 1 个，实际 ${entries.length} 个`);
-    const original = inheritedCall();
-    const out = await entries[0].listener(
-      { agent, turn: 0, step: 0, signal: new AbortController().signal },
-      async () => original,
-    );
-    requestCount += 1;
-    return { original, out };
-  };
-
   /** 读审计文件（允许半行 JSON 存在时被忽略）。 */
   const auditLines = () =>
     existsSync(auditPath)
@@ -242,14 +229,7 @@ function makeHarness(options = {}) {
 
   // 审计是 fire-and-forget 的串行链：清理前必须给它落地的机会，
   // 否则「删目录 → 在途写入又 mkdir 回来」会留下临时目录垃圾（实测会泄漏 2 个/轮）。
-  const cleanup = async () => {
-    if (requestCount > 0) {
-      await sleep(30);
-      rmSync(dir, { recursive: true, force: true });
-      await sleep(10);
-    }
-    rmSync(dir, { recursive: true, force: true });
-  };
+  const cleanup = async () => { rmSync(dir, { recursive: true, force: true }); };
 
   return {
     dir,
@@ -258,15 +238,14 @@ function makeHarness(options = {}) {
     mutateCalls,
     commandDefinitions,
     services,
-    listeners,
     injectCalls,
     effects,
+    listeners,
     settings,
     composition,
     refs,
     command,
     invoke,
-    request,
     auditLines,
     waitForAudit,
     cleanup,
@@ -286,9 +265,7 @@ test('1a 导出面：name / inject / Config 与 rc.1 契约一致', () => {
   assert.equal(typeof Config.toJSON, 'function');
 });
 
-test('1b 模型 RPC 不注册 Host 菜单项；只注册一个 agent/request 监听', (t) => {
-  // 破坏方式：apply 里不调 commands.register（或注册名写错）→ command() 抛断言；
-  //           去掉 input.hint → hint 断言失败；把 ctx.on 写在循环/重复插桩里 → 监听器数 !== 1。
+test('1b 模型 RPC 不注册 Host 菜单项；不安装旧的请求瀑布监听', (t) => {
   const h = makeHarness();
   t.after(h.cleanup);
 
@@ -297,7 +274,7 @@ test('1b 模型 RPC 不注册 Host 菜单项；只注册一个 agent/request 监
   assert.equal(h.commandDefinitions.size, 0);
   assert.ok(h.services.get('teamSettings'));
   assert.equal(typeof definition.handler, 'function');
-  assert.equal(h.listeners.filter((entry) => entry.event === 'agent/request').length, 1);
+  assert.equal(h.effects.length >= 1, true, 'the agent model selector registers its scoped listeners through effects');
 });
 
 test('1c rc.1 settings 契约：Config 投影 volatile sessions/defaults/scope，且不再依赖 installSection', (t) => {
@@ -403,11 +380,6 @@ test('3b set 不带 effort：value 只含 provider+model（R6/R4）', async (t) 
   assert.deepEqual(h.mutateCalls[0].ops, [
     { op: 'set', path: ['sessions', LEAD_ID], value: { provider: 'cpa', model: 'deepseek-flash' } },
   ]);
-
-  const { out } = await h.request(teammateAgent);
-  assert.equal(out.provider, 'cpa');
-  assert.equal(out.model, 'deepseek-flash');
-  assert.equal(out.reasoningEffort, undefined, 'R4：换了 route 且 pin 未给 effort → 必须丢弃继承来的 effort');
 });
 
 test('3c set：teammate 触发命令时作用键仍是 Lead 会话 id（R2）', async (t) => {
@@ -491,11 +463,6 @@ test('5b R6b：组合配置仍钉住时，clear 文本必须说明「仍被组�
   assert.deepEqual(h.mutateCalls[0].ops, [{ op: 'unset', path: ['sessions', LEAD_ID] }]);
   assert.match(res.text, /仍被组合配置钉住/, `clear 文本未说明组合层：${res.text}`);
   assert.match(res.text, /per-session-model/);
-
-  // 清除后请求回落到组合层（R6b 的「随后按 R3 继续解析」）。
-  const { out } = await h.request(teammateAgent);
-  assert.equal(out.provider, 'cpa');
-  assert.equal(out.model, 'per-session-model');
 });
 
 test('5c clear 只移除运行期层：组合层默认钉仍在（R6b + R3）', async (t) => {
@@ -505,17 +472,10 @@ test('5c clear 只移除运行期层：组合层默认钉仍在（R6b + R3）', 
   t.after(h.cleanup);
 
   await h.invoke(leadAgent, 'cpa deepseek-flash high');
-  const pinned = await h.request(teammateAgent);
-  assert.equal(pinned.out.reasoningEffort, 'high');
 
   const cleared = await h.invoke(leadAgent, 'clear');
   assert.equal(cleared.kind, 'success');
   assert.match(cleared.text, /仍被组合配置钉住/);
-
-  const after = await h.request(teammateAgent);
-  assert.equal(after.out.provider, 'cpa');
-  assert.equal(after.out.model, 'deepseek-flash');
-  assert.equal(after.out.reasoningEffort, 'low');
 });
 
 // ---------------------------------------------------------------------------
@@ -542,164 +502,8 @@ test('6 非法输入：error 且 mutate 次数为 0', async (t) => {
 });
 
 // ---------------------------------------------------------------------------
-// 7. 请求监听器：R1 生效范围
+// 7. settings 缺失
 // ---------------------------------------------------------------------------
-
-test('7a scope=teammates：teammate 被改写、lead 与非成员保持原配置（R1）', async (t) => {
-  // 破坏方式：判定不查 role（把 inScope 结果忽略）→ lead 也被改；
-  //           或改 pin 时整体替换 config（丢失 temperature）→ 字段保全断言失败；
-  //           或无 pin 时返回新对象而非原配置 → deepEqual 仍过，但 identity 断言会红。
-  const h = makeHarness({
-    config: { scope: 'teammates', defaults: { provider: 'cpa', model: 'deepseek-flash', reasoningEffort: 'high' } },
-  });
-  t.after(h.cleanup);
-
-  const teammate = await h.request(teammateAgent);
-  assert.equal(teammate.out.provider, 'cpa');
-  assert.equal(teammate.out.model, 'deepseek-flash');
-  assert.equal(teammate.out.reasoningEffort, 'high');
-  assert.equal(teammate.out.temperature, 0.25, 'pin 未涉及的字段必须保留');
-
-  const lead = await h.request(leadAgent);
-  assert.deepEqual(lead.out, inheritedCall(), 'scope=teammates 下 Lead 不得被钉');
-  assert.equal(lead.out, lead.original, '未命中时应原样返回 next() 的配置对象');
-
-  const stranger = await h.request(strangerAgent);
-  assert.deepEqual(stranger.out, inheritedCall(), '非成员不得被钉');
-  assert.equal(stranger.out, stranger.original);
-});
-
-test('7b scope=all：非成员以自身 agent.id 为作用键被钉（R1/R2）', async (t) => {
-  // 破坏方式：sessionId 恒取 root（非成员时 undefined → 不钉）→ 该用例变红。
-  const h = makeHarness({
-    config: { scope: 'all', sessions: { [STRANGER_ID]: { provider: 'cpa', model: 'deepseek-flash' } } },
-  });
-  t.after(h.cleanup);
-
-  const stranger = await h.request(strangerAgent);
-  assert.equal(stranger.out.provider, 'cpa');
-  assert.equal(stranger.out.model, 'deepseek-flash');
-  assert.equal(stranger.out.reasoningEffort, undefined, '换 route 且无 effort → 丢弃继承 effort（R4）');
-});
-
-test('7c 运行期层是活 thunk：外部改写 settings.yaml 后下一次请求即生效（5.2.2 + R3/R5）', async (t) => {
-  // 破坏方式：把 setSource 的值在 apply 时快照下来（`const live = current()`），
-  //           而不是每次请求调用 thunk → 本例读到的是旧值/初始值。
-  const h = makeHarness({
-    config: { scope: 'teammates', defaults: { provider: 'cpa', model: 'deepseek-flash' } },
-  });
-  t.after(h.cleanup);
-
-  const before = await h.request(teammateAgent);
-  assert.equal(before.out.model, 'deepseek-flash');
-
-  h.settings.__setUserSessions({ [LEAD_ID]: { model: 'swapped-model' } });
-
-  const after = await h.request(teammateAgent);
-  assert.equal(after.out.provider, 'cpa', 'R3 字段级合并：上层只给 model 时 provider 沿用下层');
-  assert.equal(after.out.model, 'swapped-model');
-});
-
-// ---------------------------------------------------------------------------
-// 8. 请求监听器边界：tryMembership 抛错
-// ---------------------------------------------------------------------------
-
-test('8 tryMembership 抛错：返回原配置、不抛、记一次告警（失败与边界表第 3 行）', async (t) => {
-  // 破坏方式：去掉 tryMembership 周围的 try/catch → 本例 await 直接抛出，测试报错；
-  //           或吞掉异常后返回钉住结果 → deepEqual 失败。
-  const h = makeHarness({
-    config: { scope: 'all', defaults: { provider: 'cpa', model: 'deepseek-flash' } },
-    membershipThrows: true,
-  });
-  t.after(h.cleanup);
-
-  const { original, out } = await h.request(teammateAgent);
-  assert.deepEqual(out, original);
-  assert.ok(
-    h.warnings.some((w) => /团队成员判定失败/.test(w)),
-    `应记录一次判定失败告警，实际：${JSON.stringify(h.warnings)}`,
-  );
-});
-
-// ---------------------------------------------------------------------------
-// 9. 审计（SPEC 5.5 + 失败与边界表第 4 行）
-// ---------------------------------------------------------------------------
-
-test('9a 命中时追加一行，字段恰为 SPEC 5.5 的 6 个', async (t) => {
-  // 破坏方式：字段名写错、多塞字段（如 temperature）、from/to 记成同一个对象、
-  //           或只记 hit 不记路由 → 键集合与取值断言失败。
-  const h = makeHarness({
-    config: { scope: 'teammates', defaults: { provider: 'cpa', model: 'deepseek-flash', reasoningEffort: 'high' } },
-  });
-  t.after(h.cleanup);
-
-  const { out } = await h.request(teammateAgent);
-  assert.equal(out.provider, 'cpa');
-
-  const hits = await h.waitForAudit((rec) => rec.agentId === teammateAgent.id);
-  assert.equal(hits.length, 1, `应恰好追加一行，实际：${JSON.stringify(h.auditLines())}`);
-  const rec = hits[0];
-  assert.deepEqual(Object.keys(rec).sort(), ['agentId', 'at', 'from', 'role', 'sessionId', 'to']);
-  assert.equal(rec.sessionId, LEAD_ID, 'sessionId 必须是作用键（Lead 会话 id）');
-  assert.equal(rec.role, 'teammate');
-  assert.ok(!Number.isNaN(Date.parse(rec.at)), `at 必须是可解析的 ISO8601：${rec.at}`);
-  assert.deepEqual(rec.from, { provider: 'inherit-provider', model: 'inherit-model', reasoningEffort: 'low' });
-  assert.deepEqual(rec.to, { provider: 'cpa', model: 'deepseek-flash', reasoningEffort: 'high' });
-  assert.deepEqual(Object.keys(rec.from).sort(), ['model', 'provider', 'reasoningEffort']);
-  assert.deepEqual(Object.keys(rec.to).sort(), ['model', 'provider', 'reasoningEffort']);
-
-  // 未被钉的 Lead 不产生审计行（R1 的审计侧证据）。
-  await h.request(leadAgent);
-  await sleep(60);
-  assert.equal(h.auditLines().filter((line) => line.agentId === LEAD_ID).length, 0);
-});
-
-test('9b 审计写入失败：请求仍被钉住、不抛、且只告警一次（失败与边界表第 4 行）', async (t) => {
-  // 破坏方式：把审计写进请求路径的 await（IO 失败会连累请求）→ 请求返回非钉住配置或整体抛出；
-  //           或每次失败都 warn → 告警计数 > 1。
-  const dir = mkdtempSync(join(tmpdir(), 'atmp-cmd-auditfail-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-
-  // auditPath 的父路径是一个普通文件 → mkdir 立即 ENOTDIR（不建议用 /proc：那里 mkdir 会挂住）。
-  const blocker = join(dir, 'blocker-file');
-  writeFileSync(blocker, 'x');
-
-  const h = makeHarness({
-    config: { scope: 'teammates', defaults: { provider: 'cpa', model: 'deepseek-flash' }, auditPath: join(blocker, 'audit.jsonl') },
-  });
-  t.after(h.cleanup);
-
-  const first = await h.request(teammateAgent);
-  const second = await h.request(teammateAgent);
-  assert.equal(first.out.provider, 'cpa');
-  assert.equal(second.out.provider, 'cpa');
-
-  const deadline = Date.now() + 2000;
-  while (!h.warnings.some((w) => /审计写入失败/.test(w)) && Date.now() < deadline) await sleep(10);
-  await sleep(80);
-  assert.equal(
-    h.warnings.filter((w) => /审计写入失败/.test(w)).length,
-    1,
-    `审计失败只应告警一次，实际：${JSON.stringify(h.warnings)}`,
-  );
-});
-
-// ---------------------------------------------------------------------------
-// 10. settings 缺失（失败与边界表第 2 行）
-// ---------------------------------------------------------------------------
-
-test('10a settings 缺失：组合层仍生效（Composition 层不受 settings 影响）', async (t) => {
-  // 破坏方式：把 Composition 层解析也挂在 settings 上（例如没有 settings 就整个 apply 早退）→ 不再被钉。
-  const h = makeHarness({
-    config: { scope: 'teammates', defaults: { provider: 'cpa', model: 'deepseek-flash' } },
-    withSettings: false,
-  });
-  t.after(h.cleanup);
-
-  const { out } = await h.request(teammateAgent);
-  assert.equal(out.provider, 'cpa');
-  assert.equal(out.model, 'deepseek-flash');
-});
 
 test('10b settings 缺失：show / set / clear 返回明确错误文本、零写入、不抛（失败与边界表第 2 行）', async (t) => {
   // 破坏方式：settings 缺失时抛 TypeError（读 undefined.mutate）→ 本用例整体报错；
@@ -779,5 +583,7 @@ test('model/preset operations use a plugin RPC and stock Host still refuses pres
   const result = await h.services.get('teamSettings').preset(leadAgent, 1, 'coder', new AbortController().signal);
   assert.equal(result.kind, 'error');
   assert.match(result.text, /childSetupVersion=1/);
+  assert.match(result.text, /宿主补丁|dsh-dev-image/);
+  assert.doesNotMatch(result.text, /完整的 DSH 0\.4/);
   assert.equal(h.mutateCalls.length, 0);
 });

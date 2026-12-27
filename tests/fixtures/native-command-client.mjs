@@ -1,7 +1,7 @@
 // Actual DSH command registry, popup controller/view, model directory and slot
 // renderer. Transport/session retention, locale, artwork and layout are seams.
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,19 +26,8 @@ win.HTMLElement.prototype.scrollIntoView = noop; // jsdom has no scrolling layou
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 export function closeDom() { dom.window.close(); }
 
-// Load the inspected, self-contained ranking region verbatim from the shipped
-// primitives bundle. Importing the whole module in Node would execute unrelated
-// CSS/markdown initializers; never replace the real fuzzy ranking with a mock.
-let rankByName;
-if (installation) {
-  const code = await readFile(require.resolve('@deepseek-ai/dsh-client-ui-primitives'), 'utf8');
-  const region = code.match(/\/\/#region lib\/types\/rank-by-name\.js\n([\s\S]*?)\/\/#endregion/);
-  assert.ok(region, 'the native ranking module must remain identifiable; update this test boundary if DSH changes its bundle layout');
-  rankByName = runInNewContext(`${region[1]}\nrankByName;`);
-}
 const icon = ({ className, size = 14 }) => h('svg', { className, width: size, height: size, 'aria-hidden': true });
 const primitives = {
-  rankByName,
   IconDataOutlineRegular: icon, IconChevronDownOutlineRegular: icon, IconChevronRightOutlineRegular: icon,
   IconChevronLeftOutlineRegular: icon, IconCheckOutlineRegular: icon, IconWarningOutlineRegular: icon,
   IconCloseFillRegular: icon, IconCompactOutlineRegular: icon, IconDownloadOutlineRegular: icon,
@@ -48,7 +37,7 @@ const primitives = {
   RiskConfirmation: ({ title, description }) => h('div', { role: 'dialog' }, title, description),
   isMobileDevice: () => false,
   useAnchoredPosition: () => ({}),
-  Toast: ({ message }) => h('div', { role: 'status' }, message),
+  Toast: ({ text }) => h('div', { role: 'status' }, text),
   MenuSurface: React.forwardRef((props, ref) => h('div', { ...props, ref })),
   MenuGroup: ({ label, children }) => h('section', null, h('h3', null, label), children),
   Input: React.forwardRef((props, ref) => h('input', { ...props, ref })),
@@ -56,9 +45,11 @@ const primitives = {
   observeStickyMenuGroups: () => noop,
 };
 let consoleSink;
-async function loadClient(path) {
+const bundleCache = new Map();
+function loadClient(path) {
+  if (bundleCache.has(path)) return bundleCache.get(path);
   let registration;
-  runInNewContext(await readFile(path, 'utf8'), {
+  runInNewContext(readFileSync(path, 'utf8'), {
     window: { ...win, __ModuleLoader__: { load(value) { registration = value; } }, innerWidth: 1024, innerHeight: 768,
       addEventListener: win.addEventListener.bind(win), removeEventListener: win.removeEventListener.bind(win) },
     document: win.document, Node: win.Node, Element: win.Element, HTMLElement: win.HTMLElement,
@@ -66,26 +57,43 @@ async function loadClient(path) {
     console: { ...console, error: (...args) => consoleSink?.push(args) },
   });
   assert.ok(registration?.factory, `${path} must register a native browser factory`);
-  return registration.factory((name) => name === '@deepseek-ai/dsh-client-ui-primitives' ? primitives : require(name));
+  const localRequire = createRequire(path);
+  const resolveModule = (name) => {
+    if (name === '@deepseek-ai/dsh-client-ui-primitives' || name === '@deepseek-ai/dsh-client-ui-primitives/client') return primitives;
+    // The browser shell shares one React, Cordis and store instance across
+    // every dynamic package. Do the same in the Node harness.
+    if (['react', 'react/jsx-runtime', 'react-dom', 'react-dom/client',
+      '@deepseek-ai/cordis', '@deepseek-ai/dsh-client-store'].includes(name)) return require(name);
+    let resolved;
+    try { resolved = localRequire.resolve(name); } catch { return localRequire(name); }
+    if (resolved.endsWith('/lib/client.js')) return loadClient(resolved);
+    return localRequire(name);
+  };
+  const exports = registration.factory(resolveModule);
+  bundleCache.set(path, exports);
+  return exports;
 }
 const fromInstall = (name) => loadClient(installedPackageFile(installation, `@deepseek-ai/${name}`, 'lib/client.js'));
-const commands = installation ? await fromInstall('dsh-client-ui-commands') : undefined;
-const native = installation ? await fromInstall('dsh-client-ui-model-selection') : undefined;
-const renderer = installation ? await fromInstall('dsh-client-ui-renderer') : undefined;
-const candidate = installation ? await loadClient(join(process.env.DSH_TEST_PACKAGE_ROOT ?? fileURLToPath(new URL('../..', import.meta.url)), 'dist/client.js')) : undefined;
+const commands = installation ? fromInstall('dsh-client-ui-commands') : undefined;
+const native = installation ? fromInstall('dsh-client-ui-model-selection') : undefined;
+const responsive = installation ? fromInstall('dsh-client-ui-responsive') : undefined;
+const renderer = installation ? fromInstall('dsh-client-ui-renderer') : undefined;
+const candidate = installation ? loadClient(join(process.env.DSH_TEST_PACKAGE_ROOT ?? fileURLToPath(new URL('../..', import.meta.url)), 'dist/client.js')) : undefined;
 class RemoteFacade extends Service {
   constructor(ctx) { super(ctx, 'remote'); }
   $on() { return noop; }
-  get session() { return this.ctx['remote.session']; }
-  get settings() { return this.ctx['remote.settings']; }
-  get commands() { return this.ctx['remote.commands']; }
-  get agentPresets() { return this.ctx['remote.agentPresets']; }
-  get teamSettings() { return this.ctx['remote.teamSettings']; }
+  get session() { return this.ctx['remote:session']; }
+  get settings() { return this.ctx['remote:settings']; }
+  get commands() { return this.ctx['remote:commands']; }
+  get agentPresets() { return this.ctx['remote:agentPresets']; }
+  get teamSettings() { return this.ctx['remote:teamSettings']; }
+  get models() { return this.ctx['remote:models']; }
+  get subagents() { return this.ctx['remote:subagents']; }
   async $mount(contribution) { assert.equal(contribution.package, '@lolkda/dsh-agent-team-model-pin'); return async () => {}; }
 }
 
 export async function mount(t, options = {}) {
-  assert.ok(candidate && commands && native && renderer);
+  assert.ok(candidate && commands && native && responsive && renderer);
   const root = new Context();
   const container = win.document.createElement('div');
   win.document.body.append(container);
@@ -105,7 +113,11 @@ export async function mount(t, options = {}) {
       for (const [name, value] of Object.entries(params)) text = text.replaceAll(`{${name}}`, String(value));
       return text;
     }; },
-    getSnapshot: () => localeRevision,
+    resolveText(value) {
+      if (typeof value === 'string') return value;
+      return value?.[language] ?? value?.en ?? '';
+    },
+    getSnapshot: () => ({ revision: localeRevision }),
     subscribe(fn) { localeListeners.add(fn); return () => localeListeners.delete(fn); },
   };
   const groups = options.groups ?? [{ id: 'p', name: 'Provider', models: ['main', 'team'].map((id) => ({
@@ -145,7 +157,8 @@ export async function mount(t, options = {}) {
     projections.set(id, projected);
     const address = parents.has(id) ? { parentSessionId: parents.get(id), childSessionId: id, mode: 'continuable' } : undefined;
     const session = { sessionId: id, projections: { faceOf: () => projected },
-      getSnapshot: () => ({ openState: 'open', blank: true, subagent: address ? { address } : undefined }) };
+      subscribe: () => noop,
+      getSnapshot: () => ({ openState: 'open', blank: true, subagent: address ? { address } : null }) };
     const binding = { sessionId: id, ctx: fiber.ctx, session };
     bindings.set(id, binding);
     fiber.ctx.on('slash/input-consume-token', (event) => { calls.consumed.push({ id, ...event }); return true; });
@@ -155,7 +168,11 @@ export async function mount(t, options = {}) {
   await ensureSession('lead-B');
   const setCurrent = async (id) => {
     const binding = await ensureSession(id);
-    currentBinding = { key: id, ctx: binding.ctx, hooks: {}, keyedHooks: {}, props: { sessionId: id } };
+    currentBinding = { key: id, ctx: binding.ctx, hooks: { session: binding.session },
+      keyedHooks: {
+        projection: key => binding.session.projections.faceOf(key),
+        access: () => false,
+      }, props: { sessionId: id } };
     for (const fn of listeners) fn();
   };
   await setCurrent(options.session ?? 'lead-A');
@@ -170,9 +187,9 @@ export async function mount(t, options = {}) {
   // Production gateway namespaces are tracked Services. The optional variant
   // reproduces Cordis returning a fresh caller-bound Proxy on each lookup.
   const provideRemote = (ctx, name, implementation) => {
-    if (!options.tracedRemotes) return ctx.provide(`remote.${name}`, implementation);
+    if (!options.tracedRemotes) return ctx.provide(`remote:${name}`, implementation);
     class Namespace extends Service {
-      constructor(owner) { super(owner, `remote.${name}`); }
+      constructor(owner) { super(owner, `remote:${name}`); }
     }
     const service = new Namespace(ctx);
     Object.assign(service, implementation);
@@ -181,7 +198,7 @@ export async function mount(t, options = {}) {
   await root.plugin({ name: 'command-io', apply(ctx) {
     ctx.provide('locale', locale);
     ctx.provide('sessions', sessions);
-    ctx.provide('conversation', { input: { for: () => ({ focus: () => { calls.focused++; } }) } });
+    ctx.provide('conversation', { input: { for: () => ({ focus: () => { calls.focused++; }, notify: () => {} }) } });
     ctx.provide('inputTriggers', { registerSource(value) { triggerSources.set(value.name, value); if (value.name === 'command') slash = value; return () => { triggerSources.delete(value.name); if (value.name === 'command') slash = undefined; }; } });
     provideRemote(ctx, 'commands', {
       list: async () => ({ ok: true, value: [{ name: 'host-example', description: 'Unrelated Host command', input: { hint: '<message>' } }] }),
@@ -196,11 +213,23 @@ export async function mount(t, options = {}) {
         return options.presetCatalog?.() ?? { ok: true, value: { presets: presetRows } };
       },
     });
-    ctx.provide('remote.session', {
-      async modelCatalog() {
+    provideRemote(ctx, 'models', {
+      async catalog() {
         calls.catalog++;
         return options.catalog?.() ?? { ok: true, value: { default: { provider: 'p', model: 'main' }, groups, failures: [], routableProviders: groups.map(g => g.id) } };
       },
+    });
+    provideRemote(ctx, 'subagents', {
+      async selectModelByUser(request) {
+        calls.main.push(structuredClone(request));
+        projections.get(request.sessionId)?.set({ lastUsed: null, next: {
+          provider: request.provider, model: request.model,
+          ...(request.reasoningEffort === undefined ? {} : { reasoningEffort: request.reasoningEffort }),
+        } });
+        return { ok: true, value: {} };
+      },
+    });
+    provideRemote(ctx, 'session', {
       async selectModel(request) {
         calls.main.push(structuredClone(request));
         const { sessionId, ...selection } = request;
@@ -208,7 +237,7 @@ export async function mount(t, options = {}) {
         return { ok: true };
       },
     });
-    ctx.provide('remote.settings', {
+    provideRemote(ctx, 'settings', {
       describe: async () => options.describe?.() ?? { ok: true, value: { writable: !options.readOnly, namespaces: [view] } },
       async mutate(...args) {
         calls.settings.push(structuredClone(args));
@@ -221,10 +250,26 @@ export async function mount(t, options = {}) {
     });
   } });
   await root.plugin(RemoteFacade);
+  await root.plugin({ name: 'command-modules', apply(ctx) {
+    ctx.provide('modules', {
+      subscribeModules: () => noop,
+      activeRecords: () => [],
+      resolveAsset: reference => reference,
+    });
+  } });
   await root.plugin(renderer);
   const slots = root.get('slots');
   slots.installLocale(locale);
   slots.installScope('session', { current: source, bindingSource: () => source, renderArea: (_binding, props) => props.children });
+  slots.provideRoot({
+    hooks: {
+      sessions: {
+        getSnapshot: () => ({ byId: Object.fromEntries([...bindings].map(([id]) => [id,
+          { sessionId: id, origin: parents.has(id) ? 'subagent' : undefined }])) }),
+        subscribe: () => noop,
+      },
+    },
+  });
   slots.onEntryError((key, entry, error, info) => errors.push({ key, registrant: entry.registrant, message: String(error), ...info }));
   await root.plugin({ name: 'command-frame', inject: ['slots'], apply(ctx) {
     ctx.slots.register({ name: 'root', children: {
@@ -233,6 +278,7 @@ export async function mount(t, options = {}) {
     } }, ({ renderSlot, SessionProvider }) => h(SessionProvider, null,
       renderSlot('conversation.input.model', { locked: false }), renderSlot('conversation.input.overlay')));
   } });
+  await root.plugin(responsive);
   await root.plugin(commands);
   await root.plugin(native);
   const before = slots.snapshot('conversation.input.model')[0].occupants;
@@ -255,15 +301,39 @@ export async function mount(t, options = {}) {
     return result;
   };
   const click = async (element) => { assert.ok(element); await act(async () => { element.dispatchEvent(new win.MouseEvent('click', { bubbles: true })); }); };
+  const settle = async () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+  const modelMenu = () => document.querySelector('[data-model-menu]');
+  const teamPane = kind => document.querySelector(`[data-dsh-team-settings-pane="${kind}"]`);
+  const openModelMenu = async () => {
+    const trigger = container.querySelector('button[aria-haspopup="menu"]');
+    assert.ok(trigger, 'the native model trigger renders');
+    if (trigger.getAttribute('aria-expanded') !== 'true') await click(trigger);
+    for (let attempt = 0; attempt < 20; attempt++) {
+      await settle();
+      if (modelMenu()?.querySelector('[data-dsh-team-settings-rows]')) return trigger;
+    }
+    assert.fail('the model menu must render the Team settings rows');
+  };
+  const openTeamPane = async (kind) => {
+    await openModelMenu();
+    const row = modelMenu().querySelector(`[data-model-menu-pane="team-${kind}"]`);
+    assert.ok(row, `the model menu must render the ${kind} Team settings row`);
+    await click(row);
+    for (let attempt = 0; attempt < 20; attempt++) {
+      await settle();
+      if (teamPane(kind)) return teamPane(kind);
+    }
+    assert.fail(`the native model menu must open the ${kind} Team pane`);
+  };
   return {
     root, slots, calls, errors, consoleErrors, container, before, candidateName: candidate.name,
-    popup, enter, click, groups, presetRows, session,
+    popup, enter, click, settle, modelMenu, teamPane, openModelMenu, openTeamPane, groups, presetRows, session,
     occupants: () => slots.snapshot('conversation.input.model')[0].occupants,
     panel: () => container.querySelector('[role="listbox"]'),
     candidates: async (id = currentBinding.key) => slash.candidates(session(id), { query: '', position: 'leading', signal: AbortSignal.timeout(5000) }),
     async choose(id, sessionId = currentBinding.key) {
       const controller = popup(sessionId);
-      const rows = commands.filterOptions(controller.state.getSnapshot().options, controller.state.getSnapshot().search, controller.state.getSnapshot().searchMode);
+      const rows = commands.filterOptions(controller.state.getSnapshot().options, controller.state.getSnapshot().search);
       const index = rows.findIndex(row => row.id === id);
       assert.notEqual(index, -1, `missing choice ${id}: ${JSON.stringify(rows)}`);
       await act(async () => { await controller.select(index); });

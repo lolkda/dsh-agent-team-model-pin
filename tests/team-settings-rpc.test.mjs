@@ -42,7 +42,7 @@ test('real public Gateway mounts plugin RPC without a Host slash command or nati
   } });
   await client.plugin(ClientRemote);
   const stop = await client.get('remote').$mount(TEAM_SETTINGS_REMOTE);
-  const remote = client.get('remote.teamSettings');
+  const remote = client.get('remote:teamSettings');
   assert.equal((await remote.preset('lead', 8, null)).value.kind, 'success');
   assert.equal(calls.at(-1).rawInput, 'apply 8 null');
   assert.equal((await remote.model('lead', 'show')).value.text, 'model');

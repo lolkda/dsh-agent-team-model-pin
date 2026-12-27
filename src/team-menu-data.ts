@@ -100,7 +100,6 @@ export interface TeamMenuContext {
   };
   sessions: SessionsLike;
   modelDirectories: { directoryFor(sessionId: string): TeamDirectory };
-  commandUi?: { popupFor?(ctx: unknown): { open(...args: unknown[]): void } | undefined };
 }
 
 function record(value: unknown): Record<string, unknown> {

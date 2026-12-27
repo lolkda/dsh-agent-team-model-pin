@@ -2,11 +2,9 @@
 
 > 本文件是本次开发的**唯一契约源**。`core-dev`、`plugin-dev`、`verifier` 的任务输入都是它。
 > 任何实现与本文冲突，以本文为准；需要改契约时先回报 Lead，由 Lead 更新本文后各方再动。
-> 1.6.0 适配注（DSH 0.2.2）：第 4 节 R5 的“请求进入 `agent/request` 时读取当前解析结果”改由 Agent 原生模型选择实现——在 `agent/inbox/claimed`（标准 Loop 捕获本步 `modelSelection` 之前）和 `agent/status = running` 时调用 `agent.model.current()/select()`。R5 的对外语义不变：改钉后下一次组装生效，本步及重试复用已捕获选择，已发出的请求不回改。`agent/request` 不再允许修改 provider/model/reasoningEffort。
+> **2.0.0 适配注（当前唯一支持面）：本插件只支持 DSH 0.4。** 第 16 节是当前契约，优先于第 3–15 节中关于 DSH 0.2.x、`tryMembership`、`agent/request` 瀑布、旧 `remote.*` 命名空间、旧模型菜单覆盖和插件仓库自带宿主补丁的历史描述；这些兼容路径与 `patches/` 工件均已删除。Team 预设仍依赖宿主提供的 `childSetupVersion=1` 接口：stock DSH 0.4.0-rc.1 没有，当前由 `dsh-dev-image` 的 `patches/dsh-subagent-child-setup-v1.patch` 提供。
 >
-> 1.7.0 适配注：Team 身份判定在 DSH 0.2.2-rc.2 改由 `ctx.subagents.rootOf()` + `ctx.agentTeams.isEnabled()` 完成；旧 `ctx.agentTeams.tryMembership()` 保留为 0.2.1 兼容路径。下文涉及 `tryMembership` 的历史冻结描述按此双路径理解，R1/R2 语义不变。
->
-> 当前补充契约：插件 1.4.0。第 15 节定义原生斜杠菜单，取代历史的自写模型选择器与四项菜单要求；第 14 节的 optional-peer `*` 和 SDK 单实例要求继续保留。第 8 节是历史团队协作安排，本轮由主 Agent 单独修改、验证，不启动队友。
+> 第 1–15 节保留原始行为契约与修复记录（模型钉、scope、审计、配置与历史 UI 迁移）；凡与第 16 节冲突之处，以第 16 节为准。第 8 节是历史团队协作安排。
 
 ## 1. 目标与成功标准
 
@@ -23,31 +21,21 @@
 
 ## 2. 非目标
 
-- 不改动、不替换、不 patch `@deepseek-ai/dsh-experimental-agent-team` 与 `@deepseek-ai/dsh-tool-agent-team`。
+- 不改动、不替换、不 patch `@deepseek-ai/dsh-agent-team` 与 `@deepseek-ai/dsh-tool-agent-team`。
 - 不改任何 shipped preset，不改 host 组合的其它行。
 - 不做跨进程协作；不提供 worktree / 文件锁。
 - 不管普通 `subagent` / `subagent_fork` 的模型选择（它们另有 `agentOptions` / `modelSelectionSettings` 机制）。
 - 不新增 Service、不新增 Remote、不新增面向模型的工具 schema。
 - 不修改 `list_agents` 里 Lead/队友的 `model` 显示（该列读 Agent 构造期 `options.model`）。
 
-## 3. 事实基础（已查证，决定了方案形态）
+## 3. 事实基础（DSH 0.4）
 
-- 队友今天继承 Lead 的模型：team 服务调用
-  `ctx.subagents.startContinuable({ …, request: { prompt, parent } })`，**没有**传 `agentOptions`
-  （`dsh-experimental-agent-team/lib/index.js:573`）；而底层协议支持
-  `{ provider, model, reasoningEffort, maxTokens }`（`dsh-subagent/lib/types/types.d.ts:162`）。
-  → 在不改官方包的前提下钉模型，只能拦请求。
-- 唯一受支持的拦截点是 `agent/request` 瀑布：
-  `(payload: { agent, turn, step, signal }, next) => Promise<LlmCallConfig>`，
-  `LlmCallConfig = { provider, model, reasoningEffort?, temperature?, maxTokens?, stop? }`。
-  DSH 自身的模型选择走同一条路（`dsh-agent/lib/types/model-selection.js:62`）。
-- 无标签监听器保持全局（`dsh-scope` README），因此**一个** profile 级监听器即可覆盖所有 agent。
-- 身份判定：DSH 0.2.2-rc.2 用 `ctx.subagents.rootOf(agent)` + `ctx.agentTeams.isEnabled(root)` 得到 `{ root, id, role: 'lead'|'teammate', name }`；旧宿主仍走 `ctx.agentTeams.tryMembership(agent)`。
-- 编辑器：`ctx.commands.register({ name, description, input: { hint }, handler })`，
-  handler 收到 `{ agent, rawInput, signal }`，返回 `{ kind: 'success', text? } | { kind: 'error', text }`。
-- 存储（DSH 0.1.7-rc.1）：插件导出 `Config`，以 `agent-team-model-pin` entry id 定位原生 Settings 表单；`scope`、`defaults`、`sessions` 是 volatile 字段。`settings.mutate(entryId, ops, revision)` 持久化到 Profile patch，并原地提交运行中的引用；旧同名 `settings.yaml` 段由 DSH 导入且原文件保留为 `.imported`。
-- 校验：`ctx.llm.listProviders()`、`ctx.llm.resolveModelInfo(provider, model)`。
-- `@deepseek-ai/schemastery@3.18.2` 已存在于 profile 根 `node_modules`，运行时可逐级上溯解析。
+- Team 是 `ctx.subagents` 管理的普通子代理树；`rootOf()`、`namesOf().self`、`agentTeams.isEnabled()` 给出 root、role 与模型可见名称。`tryMembership` 在 0.4 中不存在。
+- Agent 模型由 Agent 自身持有：`agent.model.current()` / `agent.model.select()`。插件通过官方 `installModelSelection()` 在 `agent/inbox/claimed` 与 `agent/status = running` 写入下一步选择；`agent/request` 不再用于改写 provider/model/reasoningEffort。
+- 队友预设由宿主提供的、发布前的 child setup 接口应用：`subagents.childSetupVersion === 1` 与 `registerChildSetup()`。该接口不是 stock DSH 0.4.0-rc.1 的一部分，当前由 `dsh-dev-image` 的 `patches/dsh-subagent-child-setup-v1.patch` 提供。插件不在 `agent/created` 后切换预设，也不随包发布宿主补丁。
+- 会话日志通过异步 `session.readEvents()` 读取；旧同步 `snapshotEvents()` 不用于新实现。
+- Host 导出 `name`、`inject = ['agentTeams']`、`Config`、`apply`；运行期操作通过 Settings 与 Typert RPC（`teamSettings`）暴露。Client 交互位于 DSH 0.4 的模型菜单行和原生 `popupSelect` 中。
+- 存储与校验沿用：`Config` 的 `scope/defaults/sessions` 为 volatile 引用；运行期写入使用 `settings.describe()/mutate()`；校验使用 `llm.listProviders()` / `llm.resolveModelInfo()`；依赖 `@deepseek-ai/schemastery ~3.21.0`。
 
 ## 4. 行为契约
 
@@ -65,7 +53,7 @@
 **R4 effort 语义**：pin 指定了 `provider` 或 `model` → 丢弃继承的 `reasoningEffort`，除非 pin 自己给了 effort；
 pin 只给 effort → 保留原 `provider` / `model`。
 
-**R5 生效时机**：请求进入 `agent/request` 时读取当前解析结果；不回改历史；不影响已存在队友的存活。
+**R5 生效时机**：在下一次步骤边界写入 Agent 的模型选择；当前步骤及其重试复用已捕获选择，已发出的请求不回改，也不影响已存在队友的存活。
 
 **R6 命令语法**：
 - `/team-model` 或 `/team-model show` → 查看当前会话的有效钉与来源层。
@@ -85,7 +73,7 @@ pin 只给 effort → 保留原 `provider` / `model`。
 | `agentTeams` 服务缺失 | 插件不激活（`inject` 依赖），不报错、不抛 |
 | `settings` 服务缺失 | Composition 层仍生效；命令返回明确错误文本，不抛 |
 | 审计文件不可写 | 记一次日志后继续，**绝不阻断模型请求** |
-| 未知 / 已失效 agent | `tryMembership` 返回 `undefined` → 不钉、不抛 |
+| 未知 / 已失效 agent | 成员判定返回 `undefined` → 不钉、不抛 |
 | 运行期 pin 含空串 | 视为未设置该字段 |
 | 运行期 route 非法 | **不校验、不回退**（错误留在设置那一刻，避免过期配置打死整个会话） |
 
@@ -164,24 +152,20 @@ export function assertRouteSelectable(
 
 ### 5.2 `src/index.ts`（插件入口）
 
-导出：`name = 'agent-team-model-pin'`、`inject = ['agentTeams', 'commands']`、`Config`、`apply(ctx, config)`。`Config` 由 Loader 校验；`scope`、`defaults`、`sessions` 是稳定的 volatile 引用，`auditPath` 是普通启动配置。
+导出：`name = 'agent-team-model-pin'`、`inject = ['agentTeams']`、`Config`、`apply(ctx, config)`。`Config` 由 Loader 校验；`scope`、`defaults`、`sessions` 是稳定的 volatile 引用，`auditPath` 是普通启动配置。
 
 `apply` 必须完成：
 
 1. 归一化配置：`{ scope, defaults, sessions, auditPath }`，非法值只告警不抛。
 2. 每次请求同步读取 `config.scope/defaults/sessions` 的 volatile 引用，不缓存旧值；使用 `settings.describe()` 的 `base` 区分组合层，命令通过 `settings.mutate(entryId, ops)` 写入。不存在已删除的 `installSection`/`setSource` 注册流程。
-3. 注册全局命令 `team-model`（`input.hint` 给出语法提示）。
-4. 注册**一个**全局 `agent/request` 监听：
+3. 发布 `teamSettings` Typert RPC（`model` 与 `preset` handler）；Host 不注册同名斜杠命令，菜单由 Client 在 DSH 0.4 的公开插槽/命令面中提供。
+4. 安装原生预设创建前运行时与 Agent 原生模型同步；不存在 `agent/request` 监听，也不读取已删除的 `tryMembership`：
 
 ```ts
-ctx.on('agent/request', async ({ agent }, next) => {
-  const config = await next();
-  const m = ctx.agentTeams.tryMembership(agent);
-  const sessionId = m?.root.id ?? agent.id;
-  const pin = resolvePin({ scope, defaults, configSessions, liveSessions: live().sessions, sessionId, role: m?.role });
-  if (!pin) return config;
-  audit({ sessionId, agentId: agent.id, role: m?.role, from: config, pin });
-  return applyPin(config, pin);
+installTeamPresetRuntime(ctx, leadId => resolvePresetPolicy(...));
+installTeamModelSync(ctx, agent => {
+  const membership = resolveTeamMembership(ctx, agent);
+  return effectivePin(membership?.root.id ?? agent.id, membership?.role);
 });
 ```
 
@@ -223,7 +207,7 @@ settings 命名空间 `agent-team-model-pin`：`{ sessions: { "<sessionId>": { p
 - 包 `exports: { ".": { types: "./dist/index.d.ts", default: "./dist/index.js" } }`，由 `npm run build`（`tsc -p tsconfig.build.json`）产出到 `dist/`。
   `tsconfig.build.json` 必须显式 `rootDir: "src"`，并启用 `rewriteRelativeImportExtensions`，使 emit 的 `./pin.ts` 被改写为 `./pin.js`。
 - `files` 只含 `dist`、`cordis.patch.yml`、`README.md`、`LICENSE`（源码、测试、docs 留在仓库、不进 tarball）。
-- 运行时依赖是 `dependencies`（不是 peer）：`@deepseek-ai/schemastery` 固定 `3.18.2`，保证 profile 安装时能解析。
+- 运行时依赖是 `dependencies`（不是 peer）：`@deepseek-ai/schemastery` 固定 `~3.21.0`，保证 profile 安装时能解析。
 - 构建期依赖：`devDependencies.typescript` 与 `@types/node`；`tsconfig.json` 的 `types: ["node"]`。
 - 脚本：`typecheck` / `build` / `test` / `check`（前四者串联）/ `smoke:dist`（断言 `dist` 入口的 `name` 与 `apply`）/ `prepare`（`build`；覆盖 `npm pack`、`npm publish` 与 git 安装，避免 `.gitignore` 忽略 `dist/` 后打出空壳包）/ `prepublishOnly`（`check` + `smoke:dist`）。
 - **不再要求**手工 `node_modules` 符号链接：`npm install` 会把 `schemastery` 装进包内 `node_modules`，`link:` 安装下的 realpath 上溯即可解析。
@@ -370,7 +354,7 @@ settings 命名空间 `agent-team-model-pin`：`{ sessions: { "<sessionId>": { p
 - Client registrant 和 DOM 版本标记更新为 1.2.3。当前页面必须验证渲染后/打开菜单后仍正常，不能把注册瞬间的 active 当作可见菜单验收。
 - Host 同步算法、1.2.2 SDK optional-peer 边界、已有会话和 settings 保持不变。不得自动重启当前 DSH；安装结果和浏览器实际新产物分别确认。
 
-## 14. DSH 0.2.0-rc.2 与无版本绑定兼容契约
+## 14. 历史：DSH 0.2.0 无版本绑定契约（已被 2.0.0 取代）
 
 - `dsh-agent` 保持 optional peer，但范围为 `*`；不按 DSH 版本号拒绝加载，不写入版本豁免。此条取代第 12 节的固定版本要求，不承诺未来破坏性 API 变更自动兼容。
 - 开发 SDK 固定为 `0.2.0-rc.2` 以复现测试；CI/发布使用该开发版本验证，不再要求 peer 字符串等于开发版本。开发 SDK 不得进入发布运行时依赖。
@@ -378,7 +362,7 @@ settings 命名空间 `agent-team-model-pin`：`{ sessions: { "<sessionId>": { p
 - 验收必须经过 DSH 自身的兼容检查、真实冷启动插件 active 与 SDK 同实例检查、原生 Client 四项菜单与卸载回退、真实 AgentLoop 请求及独立 Web 进程重启恢复；插件被跳过必须使测试失败。
 - 仅修改本插件及其测试/发布门禁；不改 DSH 核心、其它插件、用户 Profile 或当前服务。发布 npm 和重启服务均须另行明确授权。
 
-## 15. 原生斜杠选择菜单（当前迁移契约，优先于历史 UI 章节）
+## 15. 原生斜杠选择菜单（1.4.0 迁移契约，历史 UI 章节）
 
 - 删除插件自写的模型按钮、四项组合菜单、CSS 和几何定位；不再占用 `conversation.input.model`。启用、失败和卸载期间，原生主模型选择器均继续工作。
 - Web 中裸 `/team-model` 使用 DSH 原生 `popupSelect` 搜索模型，包含「跟随主 Agent」与按 provider 分组的目录；选择固定模型清除旧 effort，恢复模型默认。使用 host command decoration，不能用同名 contribution 与后端命令冲突；带参命令及非 Web 的 show/set/clear 行为不变。
@@ -387,3 +371,14 @@ settings 命名空间 `agent-team-model-pin`：`{ sessions: { "<sessionId>": { p
 - 子会话仍以持久父地址解析 Lead；因原生对子会话不提供 host catalog，可仅对子会话贡献同名入口，并从 Lead 的目录加载选项。原生会话服务无法解析所需目录时明确报错，不回退写入错误会话。
 - 不新增后端服务、工具或数据迁移；保持模型同步、审计与 SDK optional-peer `*` 不变。验证使用真实 CommandUiRuntime、PopupSelectController、原生面板与模型选择器，覆盖注册碰撞、搜索/选择、失败/重试、会话隔离与卸载。
 - 本轮仅实现、文档和验证，不自动发布、安装或重启运行中 DSH。
+
+## 16. DSH 0.4 迁移契约（当前）
+
+- **支持边界**：只支持 DSH 0.4；`engines.dsh = "^0.4.0-rc.1"`，Node `^24.22.3 || >=26.13.1`。npm 当前只有 `0.4.0-rc.1`（尚无 `0.4.0-rc.2`）；该范围接纳现有 rc.1 以及未来 rc.2 / 0.4.x，但能力判断仍以实际服务接口为准。
+- **成员判定**：先用 `ctx.agents.get(id)` 解析 live Agent（Web RPC 传入的是持久 id），再经 `subagents.rootOf`、`subagents.namesOf().self`、`agentTeams.isEnabled` 判定；`tryMembership`、`listMembers`、`spawnTeammate` 和直接属性回退全部删除。未开启 Team 模式的 root Lead 仍可配置未来队友；普通子代理不在 Team 作用域内。
+- **模型同步**：通过官方 `installModelSelection` 使用 `agent.model.current()/select()`，在 `agent/inbox/claimed` 与 `agent/status` 写入下一步选择。删除 `agent/request` 监听与请求级回退；当前步骤和重试保持同一选择。
+- **预设运行时**：只使用宿主提供的 `subagents.childSetupVersion === 1` / `registerChildSetup()` 接口。stock DSH 0.4.0-rc.1 缺少该接口；当前由 `dsh-dev-image` 的 `patches/dsh-subagent-child-setup-v1.patch` 在构建时应用到 `@deepseek-ai/dsh-subagent`。启动时在 child 发布前绑定目标预设，冷恢复从 child 自身日志/header 恢复；`agent/created` 仅保留能力缺失时的 fail-closed guard。缺少接口时具体预设拒绝保存/创建，显式“跟随主 Agent”仍可保存。插件仓库不再包含 `patches/`，发布包不再包含补丁；插件也不会在运行时自动应用宿主补丁。
+- **会话日志**：使用异步 `session.readEvents()`；预设选择只读取 child 自身后缀，fork 继承的父历史不当作新选择。
+- **Client 服务与 UI**：服务依赖使用 0.4 命名空间 `remote:settings` / `remote:agentPresets` / `remote:teamSettings`（以及直接 provider）。模型菜单通过公开 `conversation.input.model.options` 渲染三行，并通过 `openPane({ key, title })` 打开 `conversation.input.model.pane` 的 keyed 详情面板；不再调用 `commandUi.popupFor().open()`，不再覆盖 `conversation.input.model` 单插槽。`/team-preset`、`/team-model`、`/team-effort` 继续使用官方 `popupSelect`。
+- **发布与测试**：`dsh.client.inject` 只列 0.4 直接 provider（含 `client-input-trigger`，不含已更名的旧包）；开发依赖全部为 0.4.0-rc.1 包与 React 19。集成测试通过 `DSH_TEST_INSTALL_ROOT` 使用实际安装；CI 与发布工作流在安装 stock DSH 0.4.0-rc.1 后，用 `scripts/apply-dsh-host-patch.mjs` 应用 `dsh-dev-image` 固定提交上的同源补丁，再运行测试。`preset-runtime` 的完整运行时图从该安装加载，以保持 scope 身份一致。
+- **兼容数据**：配置字段与已保存的 `scope/defaults/sessions/presetSessions/auditPath` 不变；升级需要 DSH 0.4、重启 Host 并刷新页面。兼容检查以 `engines.dsh` 为唯一边界，`peerDependencies` 仍为 `*` 供包管理器解析，不代表支持 0.2.x。

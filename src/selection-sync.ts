@@ -6,8 +6,7 @@ import type { Pin } from './pin.ts';
 /**
  * The route shape this plugin reads from an Agent and hands to `agent.model`.
  *
- * DSH 0.2.2 replaced the mutable `ModelSelectionRef` argument of
- * `installModelSelection()` with the Agent-owned `Model` API:
+ * DSH 0.4's Agent-owned Model API:
  *
  * - `agent.model.current()` returns the pending choice, then the latest
  *   request's choice, then the Agent's live options;
@@ -18,9 +17,7 @@ import type { Pin } from './pin.ts';
  * step selection. `agent/inbox/claimed` is emitted synchronously by the
  * standard Loop before `model.current()`, and `agent/status = running` is
  * emitted before the first turn starts. Both are safe places to call
- * `select()`. The deprecated `agent/request` waterfall must not change the
- * provider/model/effort anymore: DSH 0.2.2 rejects a replacement that differs
- * from the selection fixed at step preparation.
+ * `select()`.
  */
 export interface SyncRoute {
   provider: string;
@@ -36,7 +33,7 @@ export interface SyncAgent {
   ctx?: Context;
   options?: Partial<SyncRoute>;
   session?: { requestHeader(): { config: SyncRoute; adapterDefaults?: { reasoningEffort?: true } } | undefined };
-  model?: {
+  model: {
     current(): Readonly<SyncRoute> | undefined;
     select(selection: Readonly<SyncRoute>): void;
   };
@@ -81,7 +78,7 @@ function sameRoute(left: SyncRoute | undefined, right: SyncRoute): boolean {
  * Install the Team model policy on every live and future Agent.
  *
  * The policy is captured live on each step boundary instead of being frozen
- * with an AsyncLocalStorage frame. That matches DSH 0.2.2's durable
+ * with an AsyncLocalStorage frame. That matches DSH 0.4's durable
  * `model/selection` projection: the next step reads the recorded choice, and a
  * setting change while an Agent is idle is visible on its next step without a
  * remount. Retries reuse the step's captured selection by design; the Loop
@@ -108,7 +105,7 @@ export function installTeamModelSync(
   let disposed = false;
 
   const apply = (agent: SyncAgent): void => {
-    if (disposed || !agent.model || typeof agent.model.select !== 'function') return;
+    if (disposed || typeof agent.model.select !== 'function') return;
     let policy: SyncPolicy | undefined;
     try {
       policy = capture(agent);
@@ -145,7 +142,7 @@ export function installTeamModelSync(
   };
 
   const attach = (agent: SyncAgent): void => {
-    if (disposed || !agent.ctx || !agent.model || bindings.has(agent)) return;
+    if (disposed || !agent.ctx || bindings.has(agent)) return;
     const applyNow = (): void => apply(agent);
     const stopStatus = agent.ctx.on('agent/status', (payload: { status?: string }) => {
       if (payload?.status === 'running') applyNow();
